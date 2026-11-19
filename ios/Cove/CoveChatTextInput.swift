@@ -5,6 +5,7 @@ import UIKit
 /// keyboard's input-view slot. The text view remains first responder while the
 /// two input modes are exchanged, so marked text, selection and undo survive.
 struct CoveChatTextInput: UIViewRepresentable {
+    static let composerPlaceholder = "输入消息…"
     @Binding var text: String
     var focused: Bool
     var stickerMode: Bool
@@ -32,7 +33,7 @@ struct CoveChatTextInput: UIViewRepresentable {
         view.keyboardDismissMode = .interactive
         view.accessibilityLabel = "消息输入"
         view.accessibilityIdentifier = "chat.input"
-        view.placeholder = "说给 Assistant 听…"
+        view.placeholder = Self.composerPlaceholder
         view.text = text
         view.updatePlaceholder()
         context.coordinator.textView = view

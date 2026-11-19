@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-11-19 — ordered reference images (build 101)
+
+- Select multiple photos, append another batch or a prior result, remove any one, and reopen the draft with the remaining order intact. Older single-reference drafts and requests are still accepted.
+- Validate the entire collection before queuing; send one multipart edit without truncation, splitting, or automatic retries. Cove enforces byte budgets, not a fixed image count. Provider/proxy limits may be tighter. See [the wire contract](docs/IMAGE_BOARD.md).
+- The text composer uses a shared, generic placeholder. Both new UI checks run in preview with no provider calls; for the native picker check, explicitly use a dedicated simulator named `Cove-Atelier-QA-…` and seed it with two synthetic PNGs using `xcrun simctl addmedia`.
+
 ## 2026-11-19 — image board, Photos saving and chat header (build 100)
 
 - An independent, collapsible drawing sheet preserves prompt/reference drafts and the original pending job ID. Results are explicitly saved or sent, never injected into a conversation automatically.

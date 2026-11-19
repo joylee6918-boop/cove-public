@@ -18,7 +18,9 @@ from storage import APIError
 CONFIG = '/etc/cove/image-board.json'
 MIB = 1024 * 1024
 MAX_REF, MAX_IMAGE = 2 * MIB, 10 * MIB
-MAX_BODY = 4 * ((MAX_REF + 2) // 3) + 128 * 1024
+MAX_REF_TOTAL = 16 * MIB  # byte budget, not a picture-count limit
+MAX_BODY = 4 * ((MAX_REF_TOTAL + 2) // 3) + 512 * 1024
+_REF_SET = b'COVE-REFS\x01'
 MAX_REPLY = 4 * ((MAX_IMAGE + 2) // 3) + 64 * 1024
 MAX_ACTIVE, MAX_HISTORY, MAX_IDS = 4, 16, 100_000
 _PRESETS = [('gpt-image-1', 'GPT Image 1'), ('gpt-image-1-mini', 'GPT Image 1 Mini')]
@@ -114,6 +116,42 @@ class _Rejected(Exception):
     pass
 
 
+def _pack_refs(body):
+    if 'reference' in body and 'references' in body:
+        raise ValueError
+    values = body.get('references', [body['reference']] if 'reference' in body else [])
+    if not isinstance(values, list):
+        raise ValueError
+    refs, total = [], 0
+    for value in values:
+        ref = _decode(value, MAX_REF)
+        total += len(ref)
+        if total > MAX_REF_TOTAL:
+            raise APIError(413, 'Reference images exceed total byte budget')
+        if not _jpeg(ref):
+            raise ValueError
+        refs.append(ref)
+    # Keep the legacy NULL/single JPEG representation and UUID fingerprints.
+    if len(refs) < 2:
+        return refs[0] if refs else None
+    return _REF_SET + b''.join(len(ref).to_bytes(4, 'big') + ref for ref in refs)
+
+
+def _unpack_refs(blob):
+    if not blob.startswith(_REF_SET):
+        return [blob]
+    view = memoryview(blob)
+    refs, pos = [], len(_REF_SET)
+    while pos < len(view):
+        size = int.from_bytes(view[pos:pos + 4], 'big'); pos += 4
+        if not 0 < size <= MAX_REF or pos + size > len(view):
+            raise ValueError
+        refs.append(view[pos:pos + size]); pos += size
+    if not refs:
+        raise ValueError
+    return refs
+
+
 def _generate(profile, prompt, ref):
     _, _, host, port, path, key, model = profile
     if ref is None:
@@ -122,10 +160,13 @@ def _generate(profile, prompt, ref):
     else:
         boundary = uuid.uuid4().hex
         prefix = ('--' + boundary + '\r\nContent-Disposition: form-data; name=').encode()
-        body = b''.join(prefix + ('"%s"\r\n\r\n' % k).encode() + v.encode() + b'\r\n'
-                        for k, v in [('model', model), ('prompt', prompt), ('n', '1')])
-        body += (prefix + b'"image"; filename="reference.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'
-                 + ref + ('\r\n--' + boundary + '--\r\n').encode())
+        parts = [prefix + ('"%s"\r\n\r\n' % k).encode() + v.encode() + b'\r\n'
+                 for k, v in [('model', model), ('prompt', prompt), ('n', '1')]]
+        refs = _unpack_refs(ref)
+        for index, image in enumerate(refs):
+            field, filename = ('image', 'reference.jpg') if len(refs) == 1 else ('image[]', f'reference-{index + 1}.jpg')
+            parts.extend([prefix + f'"{field}"; filename="{filename}"\r\nContent-Type: image/jpeg\r\n\r\n'.encode(), image, b'\r\n'])
+        body = b''.join([*parts, ('--' + boundary + '--\r\n').encode()])
         kind, resource = 'multipart/form-data; boundary=' + boundary, 'edits'
     conn = http.client.HTTPSConnection(host, port, timeout=90)
     try:
@@ -232,17 +273,13 @@ class ImageBoard:
                                for k, t in _PRESETS]}
 
     def submit(self, body):
-        if not isinstance(body, dict) or body.keys() - {'id', 'model', 'prompt', 'reference'}:
+        if not isinstance(body, dict) or body.keys() - {'id', 'model', 'prompt', 'reference', 'references'}:
             raise APIError(400, 'Invalid job fields')
         id_, model, prompt = _id(body.get('id')), body.get('model'), body.get('prompt')
         if not _name(model) or not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 8192:
             raise APIError(400, 'Invalid model or prompt')
-        ref = None
         try:
-            if 'reference' in body:
-                ref = _decode(body['reference'], MAX_REF)
-                if _mime(ref) != 'image/jpeg':
-                    raise ValueError
+            ref = _pack_refs(body)
             fingerprint = hashlib.sha256(model.encode() + b'\0' + prompt.encode() + b'\0' +
                                          hashlib.sha256(ref or b'').digest()).digest()
         except ValueError:
@@ -317,7 +354,7 @@ class ImageBoard:
                     mime, data = _generate(p, row['prompt'], row['ref'])
                     status, error = 'succeeded', None
                 except _Rejected:
-                    status, error = 'failed', 'Provider rejected the request'
+                    status, error = 'failed', 'Provider rejected the edit request' if row['ref'] else 'Provider rejected the request'
                 except Exception:
                     status, error = 'unknown', 'Provider outcome unconfirmed; not retried'
             with self.cv:

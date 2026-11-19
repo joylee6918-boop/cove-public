@@ -2423,13 +2423,11 @@ final class CoveStore: ObservableObject {
         return list.models
     }
 
-    func boardSubmit(id: String, model: String, prompt: String, reference: Data?) async throws -> CoveBoardJob {
+    func boardSubmit(id: String, model: String, prompt: String, references: [String]) async throws -> CoveBoardJob {
         guard !previewMode, isConnected, UUID(uuidString: id) != nil else { throw CoveError.message("请连接 Cove 后再生成。") }
         var body: [String: Any] = ["id": id, "model": model, "prompt": prompt]
-        if let reference {
-            guard reference.count <= 2 * 1024 * 1024 else { throw CoveError.message("参考图过大。") }
-            body["reference"] = reference.base64EncodedString()
-        }
+        if references.count == 1 { body["reference"] = references[0] } // compatible with single-image servers
+        else if !references.isEmpty { body["references"] = references }
         return try await request("v1/image-board/jobs", method: "POST", body: body)
     }
 
@@ -2468,7 +2466,7 @@ final class CoveStore: ObservableObject {
         }
         let isTravelMutation = path.hasPrefix("v1/travel/") && method == "POST"
         if isTravelMutation { request.timeoutInterval = 95 }
-        let transport = path == "v1/attachments" || isTravelMutation ? uploadSession : session
+        let transport = path == "v1/attachments" || (path == "v1/image-board/jobs" && method == "POST") || isTravelMutation ? uploadSession : session
         let (data, response) = try await transport.data(for: request)
         try Task.checkCancellation()
         guard requestGeneration == generation else { throw CancellationError() }

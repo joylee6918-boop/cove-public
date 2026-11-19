@@ -1,6 +1,6 @@
 # Cove implementation contract
 
-2026-11-19 public snapshot (client build 100). SwiftUI, **iOS 27.0+ / Xcode 27**; Python 3.12+ backend. Pinned SwiftPM packages: MarkdownUI 2.4.1, swift-cmark 0.5.0, HighlighterSwift 3.1.0, WebRTC 150.0.0. This document is a contract overview, not a claim that optional services are supplied or verified.
+2026-11-19 public snapshot (client build 101). SwiftUI, **iOS 27.0+ / Xcode 27**; Python 3.12+ backend. Pinned SwiftPM packages: MarkdownUI 2.4.1, swift-cmark 0.5.0, HighlighterSwift 3.1.0, WebRTC 150.0.0. This document is a contract overview, not a claim that optional services are supplied or verified.
 
 ## UI and state
 

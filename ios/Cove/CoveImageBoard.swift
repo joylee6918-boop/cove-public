@@ -125,7 +125,12 @@ private struct BoardScope: Hashable {
 private struct BoardRecord: Codable {
     var prompt = ""
     var model = "gpt-image-1"
-    var reference: String?
+    var reference: String? // Build 100 and earlier stored a single filename.
+    var references: [String]?
+    var referenceNames: [String] {
+        get { references ?? reference.map { [$0] } ?? [] }
+        set { references = newValue; reference = nil }
+    }
     var result: String?
     var mime: String?
     var pending: String?
@@ -140,7 +145,7 @@ private struct BoardChoice: Identifiable {
     }
 }
 
-private enum BoardFailure: Error { case image, storage }
+private enum BoardFailure: Error { case image, storage, batchTooLarge }
 
 private nonisolated enum BoardMedia {
     static let protection: Data.WritingOptions = [.atomic, .completeFileProtection]
@@ -155,6 +160,17 @@ private nonisolated enum BoardMedia {
                 kCGImageSourceShouldCacheImmediately: true
               ] as CFDictionary) else { throw BoardFailure.image }
         return image
+    }
+
+    static func encodedReferences(_ urls: [URL]) throws -> [String] {
+        var total = 0
+        return try urls.map { url in
+            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            guard !data.isEmpty, data.count <= 2 * 1024 * 1024 else { throw BoardFailure.image }
+            total += data.count
+            guard total <= 16 * 1024 * 1024 else { throw BoardFailure.batchTooLarge }
+            return data.base64EncodedString()
+        }
     }
 
     static func reference(_ url: URL) throws -> Data {
@@ -207,7 +223,6 @@ private final class BoardPage: ObservableObject, Identifiable {
     @Published private(set) var savedPhoto: URL?
     @Published private(set) var photoSaveError: String?
     @Published var picture: CGImage?
-    @Published var thumb: CGImage?
     private var retired = false, writable = false
     private var checkpoint: Task<Void, Never>?, job: Task<Void, Never>?
     private var importToken = UUID()
@@ -227,9 +242,9 @@ private final class BoardPage: ObservableObject, Identifiable {
             catch let error as CocoaError where error.code == .fileReadNoSuchFile { }
             writable = true
             // Collect abandoned staging files after a crash, never another service's files.
+            let kept = Set(record.referenceNames + [record.result].compactMap { $0 })
             for url in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-            where url.lastPathComponent.hasPrefix("asset-") &&
-                ![record.result, record.reference].contains(url.lastPathComponent) { try? fm.removeItem(at: url) }
+            where url.lastPathComponent.hasPrefix("asset-") && !kept.contains(url.lastPathComponent) { try? fm.removeItem(at: url) }
         } catch { notice = "本机画板暂时无法读取。请解锁设备后再打开；不会提交新任务。" }
     }
     var manifest: URL { directory.appending(path: "board.json") }
@@ -238,7 +253,7 @@ private final class BoardPage: ObservableObject, Identifiable {
     var choice: BoardChoice? { choices.first { $0.id == record.model } }
     var ready: Bool {
         live && writable && scope.online && record.pending == nil && !running && !importing &&
-        choice?.available == true && (record.reference == nil || choice?.reference == true)
+        choice?.available == true && (record.referenceNames.isEmpty || choice?.reference == true)
     }
     func file(_ name: String?) -> URL? {
         guard let name, name.hasPrefix("asset-"), !name.contains("/") else { return nil }
@@ -274,7 +289,7 @@ private final class BoardPage: ObservableObject, Identifiable {
     }
     func retire() {
         flush(); retired = true; job?.cancel(); job = nil; importToken = UUID()
-        badgeChanged = nil; picture = nil; thumb = nil
+        badgeChanged = nil; picture = nil
     }
     func select(_ id: String) {
         guard live else { return }
@@ -284,15 +299,10 @@ private final class BoardPage: ObservableObject, Identifiable {
     func open() async {
         guard live else { return }
         async let catalog: Void = loadChoices()
-        for isRef in [false, true] {
-            let name = isRef ? record.reference : record.result
-            guard let url = file(name), (isRef ? thumb : picture) == nil else { continue }
-            let image = try? await Task.detached {
-                try BoardMedia.preview(url, pixels: isRef ? 160 : 1536)
-            }.value
-            guard live, !Task.isCancelled else { return }
-            guard name == (isRef ? record.reference : record.result) else { continue }
-            if isRef { thumb = image } else { picture = image }
+        if picture == nil, let name = record.result, let url = file(name) {
+            let image = try? await Task.detached { try BoardMedia.preview(url, pixels: 1536) }.value
+            guard live, !Task.isCancelled, name == record.result else { return }
+            picture = image
             if image == nil { notice = "本机图片暂时无法读取。" }
         }
         await catalog
@@ -316,36 +326,33 @@ private final class BoardPage: ObservableObject, Identifiable {
         var next = record; next.unread = false; commit(next)
     }
 
-    func removeRef() {
-        guard live else { return }
-        importToken = UUID(); importing = false
-        let old = file(record.reference)
-        var next = record; next.reference = nil
-        if commit(next) { thumb = nil; if let old { try? FileManager.default.removeItem(at: old) } }
+    func removeRef(_ name: String) {
+        guard live, !importing, !running, record.referenceNames.contains(name), let url = file(name) else { return }
+        var next = record; next.referenceNames.removeAll { $0 == name }
+        if commit(next) { try? FileManager.default.removeItem(at: url) }
     }
-    func importRef(photo: PhotosPickerItem? = nil, result: URL? = nil) async {
-        guard live, photo != nil || (result != nil && file(record.result) == result) else { return }
+    func importRef(photos: [PhotosPickerItem] = [], result: URL? = nil) async {
+        guard live, !importing, !running, !photos.isEmpty || (result != nil && result == file(record.result)) else { return }
         let token = UUID(); importToken = token; importing = true
-        let url = newFile("jpg")
+        var staged: [URL] = []
         defer { if importToken == token { importing = false } }
         do {
-            let data: Data
-            if let photo, let asset = try await photo.loadTransferable(type: BoardPhoto.self) { data = asset.jpeg }
-            else if let result { data = try await Task.detached { try BoardMedia.reference(result) }.value }
-            else { throw BoardFailure.image }
-            let small = try await Task.detached {
-                try data.write(to: url, options: BoardMedia.protection)
-                return try BoardMedia.preview(url, pixels: 160)
-            }.value
-            guard live, importToken == token, result == nil || result == file(record.result) else { throw CancellationError() }
-            let old = file(record.reference)
-            var next = record; next.reference = url.lastPathComponent
+            for i in 0..<(result == nil ? photos.count : 1) {
+                guard live, importToken == token, !Task.isCancelled else { throw CancellationError() }
+                let data: Data
+                if let result { data = try await Task.detached { try BoardMedia.reference(result) }.value }
+                else if let image = try await photos[i].loadTransferable(type: BoardPhoto.self) { data = image.jpeg }
+                else { throw BoardFailure.image }
+                let url = newFile("jpg"); staged.append(url)
+                try await Task.detached { try data.write(to: url, options: BoardMedia.protection) }.value
+            }
+            guard live, importToken == token, !Task.isCancelled, result == nil || result == file(record.result) else { throw CancellationError() }
+            var next = record; next.referenceNames += staged.map(\.lastPathComponent)
             guard commit(next) else { throw BoardFailure.storage }
-            thumb = small
-            if let old { try? FileManager.default.removeItem(at: old) }
+            notice = nil
         } catch {
-            try? FileManager.default.removeItem(at: url)
-            if live, importToken == token, !(error is CancellationError) { notice = "参考图未更改，请检查照片或存储空间。" }
+            for url in staged { try? FileManager.default.removeItem(at: url) }
+            if live, importToken == token, !(error is CancellationError) { notice = "这批参考图未添加，已有图片保留。请检查照片或存储空间。" }
         }
     }
 
@@ -378,28 +385,25 @@ private final class BoardPage: ObservableObject, Identifiable {
         guard ready, !prompt.isEmpty, let store else { return }
         guard prompt.unicodeScalars.count <= 8192 else { notice = "提示词最长 8192 字。"; return }
         let model = record.model, id = UUID().uuidString.lowercased()
-        let ref: Data?
-        do {
-            if record.reference != nil {
-                guard let url = file(record.reference) else { throw BoardFailure.image }
-                ref = try Data(contentsOf: url, options: .mappedIfSafe)
-                guard let ref, !ref.isEmpty, ref.count <= 2 * 1024 * 1024 else { throw BoardFailure.image }
-            } else { ref = nil }
-        } catch { notice = "参考图无法读取，请重新选择或移除。"; return }
-        var next = record; next.pending = id
-        guard commit(next) else { return } // write-ahead before the only POST
+        let names = record.referenceNames, urls = names.compactMap { file($0) }
+        guard urls.count == names.count else { notice = "参考图无法读取，请重新选择或移除。"; return }
         running = true; notice = nil
         job = Task {
             defer { running = false; job = nil }
-            guard live else { return }
+            let refs: [String]
+            do { refs = try await Task.detached { try BoardMedia.encodedReferences(urls) }.value }
+            catch { if live { notice = (error as? BoardFailure) == .batchTooLarge ? "本次参考图合计超过 16 MiB，未提交。请减少图片或使用较小的原图。" : "参考图未能全部读取，未提交。" }; return }
+            guard live, !Task.isCancelled else { return }
+            var next = record; next.pending = id
+            guard commit(next) else { return } // write-ahead before the only POST
             do {
-                let first = try await store.boardSubmit(id: id, model: model, prompt: prompt, reference: ref)
+                let first = try await store.boardSubmit(id: id, model: model, prompt: prompt, references: refs)
                 await follow(id, first: first, store: store)
             } catch {
                 guard live else { return }
                 if let http = error as? CoveHTTPError, (400..<500).contains(http.status),
                    ![408, 409, 425, 499].contains(http.status) {
-                    finish(id, message: "服务拒绝了生成请求（HTTP \(http.status)）。请检查模型或提示词。")
+                    finish(id, message: http.status == 413 ? "这批参考图超过上传大小限制，未拆分提交。请使用较小的图片。" : "服务拒绝了生成请求（HTTP \(http.status)）。请检查模型或提示词。")
                 } else { notice = "提交结果未知。请查询原任务，不会重复提交。" }
             }
         }
@@ -439,7 +443,7 @@ private final class BoardPage: ObservableObject, Identifiable {
                     try await install(image, id: id)
                     return
                 case "failed", "error", "cancelled", "canceled", "expired", "rejected":
-                    finish(id, message: "生成未完成。可调整草稿后重新生成。"); return
+                    finish(id, message: state.error == "Provider rejected the edit request" ? "模型未接受这次编辑请求，请检查参考图数量、大小或提示词。未拆单或自动重试。" : "生成未完成。可调整草稿后重新生成。"); return
                 case "pending", "queued", "running", "processing", "submitted", "in_progress", "accepted":
                     current = nil
                     try await Task.sleep(for: .seconds(attempt < 5 ? 2 : 5))
@@ -536,7 +540,7 @@ private struct BoardForm: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     private var inks: CoveAtelierInks { .init(scheme) }
     @State private var prompt: String
-    @State private var photo: PhotosPickerItem?
+    @State private var photos: [PhotosPickerItem] = []
     @FocusState private var writing: Bool
 
     init(page: BoardPage, canSend: Bool) {
@@ -581,7 +585,19 @@ private struct BoardForm: View {
                         HStack {
                             Text("创作手记").font(.system(.headline, design: .serif))
                             Spacer()
-                            referenceRow
+                            referencePicker
+                        }
+                        if !page.record.referenceNames.isEmpty {
+                            ScrollView(.horizontal) {
+                                LazyHStack(spacing: 8) {
+                                    ForEach(Array(page.record.referenceNames.enumerated()), id: \.element) { index, name in
+                                        if let url = page.file(name) {
+                                            BoardAnchorTile(url: url, number: index + 1) { page.removeRef(name) }
+                                                .disabled(page.importing || page.running)
+                                        }
+                                    }
+                                }.padding(.vertical, 2)
+                            }
                         }
                         Rectangle().fill(inks.rule).frame(height: 0.75)
                         TextField("想画什么？也可以写下参考图要改的地方…", text: Binding(get: { prompt }, set: {
@@ -624,10 +640,10 @@ private struct BoardForm: View {
         .onChange(of: page.picture != nil && page.record.unread, initial: true) { _, visible in
             if visible { page.seen() }
         }
-        .onChange(of: photo) { _, item in
-            guard let item else { return }
-            photo = nil
-            Task { await page.importRef(photo: item) }
+        .onChange(of: photos) { _, items in
+            guard !items.isEmpty else { return }
+            photos = []
+            Task { await page.importRef(photos: items) }
         }
         .onChange(of: scenePhase) { _, phase in if phase != .active { page.flush() } }
         .onDisappear {
@@ -666,7 +682,7 @@ private struct BoardForm: View {
         }
         if page.record.pending != nil && !page.running { return "有一项尚未取回的任务。查询不会重新提交。" }
         if page.choice?.available != true { return "绘图模型尚未接入，草稿会留在这里。" }
-        if page.record.reference != nil && page.choice?.reference != true { return "此模型只支持文字。请移除参考图或更换模型。" }
+        if !page.record.referenceNames.isEmpty && page.choice?.reference != true { return "此模型只支持文字。请移除参考图或更换模型。" }
         return nil
     }
     private var canvas: some View {
@@ -699,26 +715,42 @@ private struct BoardForm: View {
             Task { await page.saveToPhotos(url) }
         }.disabled(page.savingPhoto || page.savedPhoto == url).accessibilityIdentifier("board.saveToPhotos")
         Button("继续编辑", systemImage: "pencil") { Task { await page.importRef(result: url) } }
-            .disabled(page.importing)
+            .disabled(page.importing || page.running)
         Menu {
             Button("发到当前聊天", systemImage: "paperplane") { Task { await page.send(url) } }
                 .disabled(!canSend || page.sending || !page.scope.online)
         } label: { Image(systemName: "ellipsis") }.accessibilityLabel("作品操作")
     }
-    private var referenceRow: some View {
+    private var referencePicker: some View {
         HStack(spacing: 6) {
-            if let image = page.thumb {
-                Image(decorative: image, scale: 1).resizable().scaledToFill()
-                    .frame(width: 48, height: 48).clipShape(RoundedRectangle(cornerRadius: 9))
-            }
-            PhotosPicker(selection: $photo, matching: .images) {
-                Label(page.record.reference == nil ? "添加参考图" : "更换参考图", systemImage: "photo.badge.plus")
-                .frame(minHeight: 44)
-            }.disabled(page.importing)
+            let count = page.record.referenceNames.count
+            PhotosPicker(selection: $photos, maxSelectionCount: nil, selectionBehavior: .ordered, matching: .images) {
+                Label(count == 0 ? "添加参考图" : "添加参考图（\(count)）", systemImage: "photo.badge.plus")
+                    .frame(minHeight: 44)
+            }.disabled(page.importing || page.running).accessibilityIdentifier("board.addReferences")
             if page.importing { ProgressView().controlSize(.small) }
-            if page.record.reference != nil {
-                Button("移除", role: .destructive) { page.removeRef() }
-            }
         }.font(.subheadline)
+    }
+}
+
+private struct BoardAnchorTile: View {
+    let url: URL, number: Int
+    let remove: () -> Void
+    @State private var thumbnail: CGImage?
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Group {
+                if let thumbnail { Image(decorative: thumbnail, scale: 1).resizable().scaledToFill() }
+                else { Image(systemName: "photo") }
+            }.frame(width: 72, height: 64).clipShape(RoundedRectangle(cornerRadius: 8))
+            Button(action: remove) {
+                Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette).foregroundStyle(.white, .black.opacity(0.7))
+                    .padding(4).frame(width: 44, height: 44, alignment: .topTrailing).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("移除第 \(number) 张参考图").accessibilityIdentifier("board.removeRef.\(number)")
+        }
+        .task(id: url) {
+            let image = try? await Task.detached { try BoardMedia.preview(url, pixels: 160) }.value
+            if !Task.isCancelled { thumbnail = image }
+        }.onDisappear { thumbnail = nil }
     }
 }

@@ -378,6 +378,48 @@ final class CoveChatStyleUITests: XCTestCase {
         close.tap(); XCTAssertTrue(close.waitForNonExistence(timeout: 4)); XCTAssertTrue(brush.isHittable)
     }
 
+    func testAtelierPickerImportsTwoSelectedImages() throws {
+        #if targetEnvironment(simulator)
+        // Opt in only on a dedicated simulator seeded with synthetic PNGs via simctl addmedia.
+        guard ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"]?.hasPrefix("Cove-Atelier-QA-") == true else {
+            throw XCTSkip("Requires a dedicated Cove-Atelier-QA- simulator containing synthetic images only")
+        }
+        continueAfterFailure = false
+        let app = XCUIApplication(); app.launchArguments = ["--preview", "--board-result-qa"]; app.launch()
+        let brush = app.buttons["chat.imageBoard"]
+        XCTAssertTrue(brush.waitForExistence(timeout: 12)); brush.tap()
+        let picker = app.buttons["board.addReferences"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 5)); picker.tap()
+        let cells = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'PXGGridLayout-Info' OR identifier == 'Photo' OR elementType == %d", XCUIElement.ElementType.cell.rawValue))
+        XCTAssertTrue(cells.element(boundBy: 1).waitForExistence(timeout: 6))
+        cells.element(boundBy: 0).tap(); cells.element(boundBy: 1).tap()
+        let done = app.buttons.matching(NSPredicate(format: "label MATCHES[c] %@", "^(Add|添加|加入|Done|完成)(.*[0-9].*)?$" )).firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 5)); done.tap()
+        XCTAssertTrue(app.buttons["board.removeRef.2"].waitForExistence(timeout: 12))
+        XCTAssertTrue(picker.label.contains("2"))
+        #else
+        throw XCTSkip("Simulator fixture only")
+        #endif
+    }
+
+    func testAtelierAppendsAndIndividuallyRemovesAnchors() {
+        continueAfterFailure = false
+        let app = XCUIApplication(); app.launchArguments = ["--preview", "--board-result-qa"]; app.launch()
+        let brush = app.buttons["chat.imageBoard"]
+        XCTAssertTrue(brush.waitForExistence(timeout: 12))
+        brush.tap()
+        let primary = app.buttons["board.primary"]
+        XCTAssertTrue(primary.waitForExistence(timeout: 5)); primary.tap(); primary.tap()
+        let edit = app.buttons["继续编辑"], first = app.buttons["board.removeRef.1"], second = app.buttons["board.removeRef.2"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 12)); edit.tap()
+        XCTAssertTrue(first.waitForExistence(timeout: 5)); edit.tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        app.buttons["board.collapse"].tap(); brush.tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 5)); first.tap()
+        XCTAssertTrue(second.waitForNonExistence(timeout: 3)); XCTAssertTrue(first.exists)
+        XCTAssertTrue(app.buttons["board.addReferences"].label.contains("1"))
+    }
+
     private func exercisePhotoSave(allow: Bool) {
         continueAfterFailure = false
         let app = XCUIApplication()

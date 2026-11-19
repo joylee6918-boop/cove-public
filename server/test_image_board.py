@@ -136,6 +136,35 @@ class BoardTest(unittest.TestCase):
         for p in [self.root / 'image-board', self.root / 'image-board' / 'board.sqlite3']:
             self.assertFalse(p.stat().st_mode & 0o077)
 
+    def test_many_references_order_and_single_dispatch(self):
+        self.configure()
+        # Distinct, valid JPEGs with tiny comment segments; no provider traffic.
+        refs = [JPEG[:2] + b'\xff\xfe\x00\x03' + bytes([i]) + JPEG[2:] for i in range(32)]
+        values = [base64.b64encode(r).decode() for r in refs]
+        job = self.job(model='B', references=values)
+        self.route('jobs', job); self.wait(job['id'], 'succeeded'); self.route('jobs', job)
+        self.assertEqual(len(self.calls), 1)
+        _, method, path, data, _ = self.calls[0]
+        self.assertEqual((method, path), ('POST','/v1/images/edits'))
+        self.assertEqual(data.count(b'name="image[]"'), len(refs))
+        pos = 0
+        for i, ref in enumerate(refs, 1):
+            pos = data.index(f'filename="reference-{i}.jpg"'.encode(), pos)
+            pos = data.index(ref, pos) + len(ref)
+        self.error(409, self.route, 'jobs', dict(job, references=values[::-1]))
+        single = self.job(model='B', reference=values[0]); self.route('jobs', single)
+        self.wait(single['id'], 'succeeded')
+        self.route('jobs', dict(self.job(id=single['id'], model='B'),references=values[:1]))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_invalid_batch_is_never_partially_sent(self):
+        self.configure(); good = base64.b64encode(JPEG).decode()
+        for kw in [dict(references=good), dict(references=[good,'broken']), dict(reference=good,references=[good])]:
+            self.error(400, self.route, 'jobs', self.job(model='B', **kw))
+        with patch.object(ib,'MAX_REF_TOTAL',len(JPEG)+1):
+            self.error(413, self.route, 'jobs', self.job(model='B',references=[good,good]))
+        self.assertFalse(self.calls)
+
     def test_validation(self):
         self.configure()
         for patch_ in [dict(id='bad'), dict(prompt=' '), dict(model=[]), dict(baseURL='malicious'),

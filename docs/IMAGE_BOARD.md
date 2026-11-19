@@ -39,11 +39,11 @@ Add profiles for other trusted HTTPS bases/keys. Client-facing IDs are unique ac
 | Method and path (prefix: `/v1/image-board`) | JSON |
 |---|---|
 | GET `/models` | `{"models":[{"id":"…","title":"…","supportsReference":true,"available":true}]}` |
-| POST `/jobs` | Send `{"id":"<hyphenated UUID>","model":"<configured id>","prompt":"…"}`; optionally add `reference` (bare base64 JPEG). Returns job status. |
+| POST `/jobs` | Send `{"id":"<hyphenated UUID>","model":"<configured id>","prompt":"…"}`; optionally add `references` (ordered array of bare base64 JPEGs). Legacy `reference` (one base64 JPEG) remains supported and is equivalent to the same one-element array; never send both. Returns job status. |
 | GET `/jobs/<id>` | For example, `{"id":"…","status":"succeeded"}`. Status: queued, running, succeeded, failed or unknown. Optional safe `error`. Never-admitted UUID: 404. |
 | GET `/jobs/<id>/image` | `{"mime":"image/png","data":"<base64>"}` (also JPEG/WebP); 404 if no retained successful result. |
 
-Prompts: 1–8192 characters, not all whitespace. Reference: ≤2 MiB after strict base64 decoding; POST body capped before parsing (base64 allowance + 128 KiB). Result: ≤10 MiB of image-file bytes after base64 decoding, with a separate cap on the upstream JSON. Image types are identified from file headers; the server does not decompress rasters. There is no thumbnail, static result file, or unauthenticated media URL. Do not log request/response bodies or cache images through another route.
+Prompts: 1–8192 characters, not all whitespace. References: ≤2 MiB per JPEG and ≤16 MiB decoded in aggregate. No fixed image-count cap in Cove. The phone can append ordered selections, remove individual images and reopen older one-image drafts. The server validates the entire batch before admission; ordered inputs go in one edit request as repeated `image[]` parts, never silently truncated or split into billable calls. The upstream model and reverse proxy may have tighter limits. POST body is capped before parsing (base64 allowance + 512 KiB). Result: ≤10 MiB of image-file bytes after base64 decoding, with a separate cap on the upstream JSON. Image types are identified from file headers; the server does not decompress rasters. There is no thumbnail, static result file, or unauthenticated media URL. Do not log request/response bodies or cache images through another route.
 
 ## Saving an artwork on iPhone
 

@@ -854,10 +854,20 @@ private struct CoveTextComposerControls: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: 6) {
             HStack(alignment: .bottom, spacing: 0) {
-                TextField("说给 Assistant 听…", text: $draftState.text, axis: .vertical)
+                TextField("", text: $draftState.text, axis: .vertical)
                     .lineLimit(1...6).font(.body).focused($focused)
-                    .padding(.leading, 12).padding(.trailing, 2).padding(.vertical, 10)
+                    .padding(.vertical, 10)
+                    .overlay(alignment: .leading) {
+                        if draftState.text.isEmpty {
+                            Text(verbatim: CoveChatTextInput.composerPlaceholder)
+                                .font(.footnote).lineLimit(2).minimumScaleFactor(0.85)
+                                .foregroundStyle(Color(uiColor: .placeholderText))
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
+                    .padding(.leading, 12).padding(.trailing, 2)
                     .accessibilityLabel("消息输入").accessibilityIdentifier("chat.input")
+                    .accessibilityHint(draftState.text.isEmpty ? CoveChatTextInput.composerPlaceholder : "")
                     .disabled(hasVoiceDraft)
                 CoveInputModeButton(stickerMode: showingStickers, reduceMotion: reduceMotion, action: openStickers)
                     .frame(width: 44, height: 44).disabled(hasVoiceDraft)
