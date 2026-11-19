@@ -1,6 +1,6 @@
 # Cove implementation contract
 
-2026-11-04 public snapshot (client build 86). SwiftUI, **iOS 27.0+ / Xcode 27**; Python 3.12+ backend. Pinned SwiftPM packages: MarkdownUI 2.4.1, swift-cmark 0.5.0, HighlighterSwift 3.1.0, WebRTC 150.0.0. This document is a contract overview, not a claim that optional services are supplied or verified.
+2026-11-19 public snapshot (client build 100). SwiftUI, **iOS 27.0+ / Xcode 27**; Python 3.12+ backend. Pinned SwiftPM packages: MarkdownUI 2.4.1, swift-cmark 0.5.0, HighlighterSwift 3.1.0, WebRTC 150.0.0. This document is a contract overview, not a claim that optional services are supplied or verified.
 
 ## UI and state
 
@@ -24,6 +24,7 @@ The authoritative route validation is `server/cove.py`; domain modules own their
 | Route family | Responsibility / implementation |
 |---|---|
 | `/health` | Process readiness only, no inference of model availability |
+| `/v1/image-board/{models,jobs,…}` | Owner-only configured catalog, idempotent job submission and result retrieval; separate from chat. See [image board](IMAGE_BOARD.md). |
 | `/v1/conversations` | Persistent conversation creation/listing and explicit thread mapping |
 | `/v1/messages` | Durable message ACK, identity conflicts, incremental revisions, bounded history |
 | `/v1/messages/search`, `/v1/messages/calendar` | Visible message query, date/month filters, cursor pagination and counts (`storage.py`) |

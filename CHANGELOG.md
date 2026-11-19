@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-11-19 — image board, Photos saving and chat header (build 100)
+
+- An independent, collapsible drawing sheet preserves prompt/reference drafts and the original pending job ID. Results are explicitly saved or sent, never injected into a conversation automatically.
+- Photos uses add-only permission and the original image resource; success is shown only after the Photos transaction completes. The chat header retains the terminal and moves history search to More.
+- Optional owner-authenticated image jobs require an operator-supplied provider/key and model allowlist. No account catalog, deployed config, real artwork, transcripts, screenshots, or runtime database is distributed. See [image board](docs/IMAGE_BOARD.md).
+
+Publication checks: simulator build-for-testing; four simulator UI tests (header/search, independent drafts, Photos allow and deny); seven fake-provider board tests; loopback owner-route checks (401/200/400). No real provider job or device install was performed for this publication.
+
 ## 2026-11-04 — geofencing and native activity queue (client build 86)
 
 Incremental sanitized changes on the public branch, not private Git history or a

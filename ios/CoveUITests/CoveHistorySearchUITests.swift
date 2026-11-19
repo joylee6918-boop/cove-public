@@ -1,14 +1,19 @@
 import XCTest
 
 final class CoveHistorySearchUITests: XCTestCase {
+    private func openSearch(_ app: XCUIApplication) {
+        let more = app.buttons["chat.conversations"]
+        XCTAssertTrue(more.waitForExistence(timeout: 15)); more.tap()
+        app.buttons["chat.search"].tap()
+    }
+
     func testFarHistoryResultMaterializesThenCanReturnToLatest() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--preview", "--stress", "--chat-send-qa"]
         app.launch()
-        XCTAssertTrue(app.buttons["chat.search"].waitForExistence(timeout: 15))
         XCTAssertFalse(app.otherElements["chat.bubble.stress-100"].exists)
-        app.buttons["chat.search"].tap()
+        openSearch(app)
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap(); search.typeText("历史示例 101\n")
@@ -37,8 +42,7 @@ final class CoveHistorySearchUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--preview"]
         app.launch()
-        XCTAssertTrue(app.buttons["chat.search"].waitForExistence(timeout: 10))
-        app.buttons["chat.search"].tap()
+        openSearch(app)
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = "yyyy-MM-dd"
@@ -60,7 +64,7 @@ final class CoveHistorySearchUITests: XCTestCase {
         let back = app.buttons["chat.search.returnToCurrent"]
         XCTAssertTrue(back.isHittable)
         back.tap()
-        XCTAssertTrue(app.buttons["chat.search"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["chat.conversations"].waitForExistence(timeout: 5))
         XCTAssertFalse(back.exists)
     }
 
@@ -68,8 +72,7 @@ final class CoveHistorySearchUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--preview"]
         app.launch()
-        XCTAssertTrue(app.buttons["chat.search"].waitForExistence(timeout: 10))
-        app.buttons["chat.search"].tap()
+        openSearch(app)
         XCTAssertTrue(app.buttons["chat.search.month.previous"].waitForExistence(timeout: 10))
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -90,8 +93,7 @@ final class CoveHistorySearchUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--preview"]
         app.launch()
-        XCTAssertTrue(app.buttons["chat.search"].waitForExistence(timeout: 10))
-        app.buttons["chat.search"].tap()
+        openSearch(app)
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap(); search.typeText("Cove\n")

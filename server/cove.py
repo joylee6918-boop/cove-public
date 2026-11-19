@@ -72,6 +72,7 @@ class Application:
         self.store, self.token, self.runtime = store, token, runtime
         self.travel = TravelBridge(store)
         self.wallet = Wallet(store.directory)
+        self.image_board = None
         from cove_location import CoveLocation
         self.location = CoveLocation(store)
         if runtime is not None:
@@ -338,6 +339,8 @@ class Application:
             # job/dispatch intent will fence recovery if the process is stopped.
             raise RuntimeError('Cove worker 尚未退出，未关闭仍可能被使用的存储')
         self.app_events.close()
+        if self.image_board is not None:
+            self.image_board.close()
         self.wallet.close()
         self.location.data.close()
         self.location.geofences.close()
@@ -417,6 +420,10 @@ class Application:
                                                  queued=path == '/v1/app-events/queued')
                 if not hmac.compare_digest(authorization.encode(), ('Bearer ' + app.token).encode()):
                     raise APIError(401, '连接密钥无效')
+                if path.startswith('/v1/image-board/'):
+                    if url.query: raise APIError(400, '画板接口不接受查询参数')
+                    from image_board import route_image_board
+                    return route_image_board(self, app, path, method)
                 if path == '/v1/personal-ledger' or path.startswith('/v1/personal-ledger/'):
                     from personal_ledger import MAX_UPLOAD
                     if url.query:

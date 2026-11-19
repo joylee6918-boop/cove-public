@@ -79,6 +79,73 @@ private struct Avatar: View {
     }
 }
 
+/// Only the explicitly picked photo is used; keep a small local thumbnail.
+private struct CoveChatHeader: View {
+    let status: String
+    let dotColor: Color
+    @ScaledMetric(relativeTo: .body) private var capsuleHeight: CGFloat = 44
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @AppStorage("cove.chat.header.avatar.v1") private var thumbnail = Data()
+    @State private var choice: PhotosPickerItem?
+    @State private var error: String?
+
+    var body: some View {
+        PhotosPicker(selection: $choice, matching: .images) {
+            // Keep the avatar beside both text rows.
+            HStack(spacing: 8) {
+                Group {
+                    if let image = UIImage(data: thumbnail) {
+                        Image(uiImage: image).resizable().scaledToFill()
+                            .frame(width: 28, height: 28).clipShape(Circle())
+                    } else {
+                        Text("A").font(.system(size: 15, weight: .bold, design: .serif))
+                            .foregroundStyle(CoveStyle.accentText).frame(width: 28, height: 28)
+                            .background(Color(uiColor: .systemBackground), in: Circle())
+                    }
+                }.accessibilityHidden(true)
+                VStack(spacing: 1) {
+                    Text("Assistant").font(.headline).foregroundStyle(Color(uiColor: .label)).lineLimit(1)
+                    HStack(spacing: 4) {
+                        Circle().fill(dotColor).frame(width: 4, height: 4)
+                        Text(status).lineLimit(1).minimumScaleFactor(0.78)
+                    }
+                    .font(.caption2).foregroundStyle(Color(uiColor: .secondaryLabel))
+                }
+            }
+            .padding(.leading, 7).padding(.trailing, 12).padding(.vertical, 6)
+            .frame(width: 144, height: capsuleHeight)
+            .background {
+                if reduceTransparency || contrast == .increased { Capsule().fill(CoveStyle.card) }
+                else { Color.clear.glassEffect(.regular, in: Capsule()) }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("更换 Assistant 的头像")
+        .accessibilityValue(status)
+        .accessibilityIdentifier("chat.identity")
+        .frame(maxWidth: .infinity, alignment: .center)
+        .transaction { $0.animation = nil }
+        .task(id: choice) {
+            guard let choice else { return }
+            do {
+                guard let data = try await choice.loadTransferable(type: Data.self) else { throw CoveWallpaperFiles.WallpaperError.unreadable }
+                let image = try await CoveWallpaperFiles.preview(data, maxPixelSize: 192)
+                try Task.checkCancellation()
+                guard let jpeg = image.jpegData(compressionQuality: 0.85) else { throw CoveWallpaperFiles.WallpaperError.unreadable }
+                thumbnail = jpeg
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+            if !Task.isCancelled { self.choice = nil }
+        }
+        .alert("头像没有更换", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("好") { error = nil }
+        } message: { Text(error ?? "") }
+    }
+}
+
 private struct HomeView: View {
     @EnvironmentObject private var store: CoveStore
     @State private var lifeRefreshID = UUID()
@@ -746,6 +813,22 @@ private struct CoveAudioModePicker: View {
     }
 }
 
+private struct CoveBoardShortcut: View {
+    @ObservedObject var board: CoveImageBoardModel
+    let open: () -> Void
+    var body: some View {
+        Button(action: open) {
+            Image(systemName: "paintbrush.pointed")
+                .font(.title3).foregroundStyle(CoveStyle.teal)
+                .overlay(alignment: .topTrailing) {
+                    if board.unread { Circle().fill(CoveStyle.teal).frame(width: 6, height: 6).offset(x: 5, y: -2) }
+                }
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(board.unread ? "画板，有新作品" : "画板")
+            .accessibilityIdentifier("chat.imageBoard")
+    }
+}
+
 /// Owns the only view subscription to live typed text. The app-wide CoveStore
 /// deliberately does not publish keystrokes, so history, tabs and panels stay
 /// outside the input invalidation domain.
@@ -757,6 +840,8 @@ private struct CoveTextComposerControls: View {
     let voiceSending: Bool
     let hasVoiceDraft: Bool
     let canSend: Bool
+    let board: CoveImageBoardModel
+    let openBoard: () -> Void
     let openStickers: () -> Void
     let toggleVoiceMode: () -> Void
     let send: () -> Void
@@ -783,10 +868,19 @@ private struct CoveTextComposerControls: View {
             CoveVoiceModeButton(voiceMode: false, disabled: voiceSending, action: toggleVoiceMode)
                 .frame(width: 44, height: 44).contentShape(Rectangle()).disabled(voiceSending)
 
-            if hasText {
-                CoveComposerNativeButton(isBusy: false, disabled: !canSend, reduceMotion: reduceMotion, action: send)
-                    .frame(width: 44, height: 44).disabled(!canSend)
-            }
+            // Keep the editor width stable when the draft becomes empty/nonempty;
+            // inserting a button here reflows the text and the history viewport.
+            CoveComposerNativeButton(isBusy: false, disabled: !hasText || !canSend, reduceMotion: reduceMotion, action: send)
+                .frame(width: 44, height: 44)
+                .opacity(hasText ? 1 : 0)
+                .disabled(!hasText || !canSend)
+                .allowsHitTesting(hasText && canSend)
+                .accessibilityHidden(!hasText)
+                .overlay {
+                    if draftState.text.isEmpty && !focused && !hasVoiceDraft && !showingStickers {
+                        CoveBoardShortcut(board: board, open: openBoard)
+                    }
+                }
         }
     }
 }
@@ -812,6 +906,12 @@ private struct ChatView: View {
     @State private var showingStickers = false
     @State private var uploadCount = 0
     @State private var isUploading = false
+    @State private var showingBoard = false
+    private var boardPresentationOccupied: Bool {
+        showingAttachments || showingSystemPhotos || pendingFileImporter || showingFileImporter || showingLocation ||
+        showingStickers || showingConversations || showingTerminal || showingSearch || showingVoice || showingRealtime ||
+        voiceRecorder.hasDraft || voiceSending || attachmentError != nil || isUploading
+    }
     @State private var showingConversations = false
     @State private var showingTerminal = false
     @State private var showingSearch = false
@@ -862,19 +962,15 @@ private struct ChatView: View {
         // wallpaper coordinates as the root behind the native floating tab bar.
         .background { CoveChatWallpaperView().ignoresSafeArea() }
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.automatic, for: .navigationBar)
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) { terminalButton }
             ToolbarItem(placement: .principal) {
-                VStack(spacing: 1) {
-                    Text("Assistant").font(.subheadline.weight(.semibold))
-                    Text(store.isBusy ? "正在回复…" : store.connectionStatus)
-                        .font(.caption2).foregroundStyle(CoveStyle.secondaryText).lineLimit(1)
-                }.accessibilityElement(children: .combine)
+                CoveChatHeader(status: headerPresence, dotColor: headerDotColor)
             }
-            ToolbarItem(placement: .topBarLeading) { searchButton }
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                terminalButton
-                conversationButton
-            }
+            .sharedBackgroundVisibility(.hidden)
+            .contentMarginsRemoved()
+            ToolbarItem(placement: .topBarTrailing) { conversationButton }
         }
         .sheet(isPresented: $showingStickers, onDismiss: {
             if returnToKeyboardAfterStickers { composerFocused = true }
@@ -888,6 +984,9 @@ private struct ChatView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+        .modifier(CoveBoardPresentation(board: store.imageBoard, store: store, presented: $showingBoard,
+            onChat: store.selectedTab == 2, occupied: boardPresentationOccupied,
+            editing: composerFocused || historyInteracting))
         .sheet(isPresented: $showingConversations) { ConversationSheet() }
         .sheet(isPresented: $showingTerminal) {
             CoveTerminalModeContainer(shellAPI: store.shellAPI(conversationID: store.activeConversationID)) {
@@ -1030,6 +1129,7 @@ private struct ChatView: View {
             .contentShape(Rectangle())
             .refreshable { await expandHistoryAndWait(proxy, earlier: true) }
             .scrollDismissesKeyboard(.interactively)
+            .scrollEdgeEffectStyle(.soft, for: .top)
             .accessibilityIdentifier("chat.history")
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             // Telegram updates history insets with the input-panel layout.
@@ -1248,23 +1348,33 @@ private struct ChatView: View {
 
     // Native bar buttons provide the hit area; 44pt label frames get additional
     // glass padding on iOS 26 and squeeze the centered principal title.
-    private var terminalButton: some View {
-        Button { composerFocused = false; showingTerminal = true } label: {
-            Image(systemName: "terminal").font(.body)
-        }.accessibilityLabel("终端").accessibilityIdentifier("chat.terminal")
+    private var headerDotColor: Color {
+        if store.isBusy { return CoveStyle.adaptive(0xC56A94, 0xECA7C9) }
+        if store.isConnected || store.previewMode { return CoveStyle.adaptive(0x52746C, 0xAED4C8) }
+        return Color(uiColor: .tertiaryLabel)
     }
 
-    private var searchButton: some View {
-        Button { composerFocused = false; showingSearch = true } label: {
-            Label("记录", systemImage: "magnifyingglass").font(.subheadline)
-                .foregroundStyle(Color(uiColor: .secondaryLabel))
-        }.tint(Color(uiColor: .secondaryLabel))
-            .accessibilityLabel("聊天记录：搜索与日历").accessibilityIdentifier("chat.search")
+    private var headerPresence: String {
+        if store.isBusy { return "正在回复…" }
+        if !store.canReturnToCurrentChat, store.isConnected || store.previewMode,
+           let date = store.messages.last(where: { $0.role == "assistant" })?.createdAt {
+            return "最近活跃 " + date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        }
+        return store.connectionStatus
+    }
+
+    private var terminalButton: some View {
+        Button { composerFocused = false; showingTerminal = true } label: {
+            Image(systemName: "terminal").font(.body).foregroundStyle(CoveStyle.adaptive(0x98305F, 0xF4BCD8))
+        }.accessibilityLabel("终端").accessibilityIdentifier("chat.terminal")
     }
 
     private var conversationButton: some View {
         Menu {
-            Button("聊天记录", systemImage: "calendar") { composerFocused = false; showingSearch = true }
+            Button("搜索聊天记录", systemImage: "magnifyingglass") { composerFocused = false; showingSearch = true }
+                .accessibilityIdentifier("chat.search")
+            Button("画板", systemImage: "paintbrush.pointed") { composerFocused = false; showingBoard = true }
+                .accessibilityIdentifier("chat.menu.imageBoard")
             Button("返回当前聊天", systemImage: "arrow.down.to.line") {
                 composerFocused = false
                 Task { await store.returnFromMessageSearch() }
@@ -1281,8 +1391,9 @@ private struct ChatView: View {
                 }.accessibilityIdentifier("chat.stop")
             }
         } label: {
-            Image(systemName: "ellipsis").font(.body)
-        }.accessibilityLabel("会话与通话").accessibilityIdentifier("chat.conversations")
+            Image(systemName: "ellipsis").font(.body).frame(width: 22, height: 22)
+                .foregroundStyle(CoveStyle.adaptive(0x98305F, 0xF4BCD8))
+        }.accessibilityLabel("更多聊天操作").accessibilityIdentifier("chat.conversations")
     }
 
     private func cancelVoiceContext() {
@@ -1459,6 +1570,8 @@ private struct ChatView: View {
                         voiceSending: voiceSending,
                         hasVoiceDraft: voiceRecorder.hasDraft,
                         canSend: store.canSendMessages || store.isLocalSendQA,
+                        board: store.imageBoard,
+                        openBoard: { showingBoard = true },
                         openStickers: {
                         returnToKeyboardAfterStickers = false
                         composerFocused = false

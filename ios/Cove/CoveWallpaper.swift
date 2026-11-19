@@ -112,12 +112,12 @@ enum CoveWallpaperFiles {
         }.value
     }
 
-    static func preview(_ data: Data) async throws -> UIImage {
+    static func preview(_ data: Data, maxPixelSize: Int = maximumPixelSize) async throws -> UIImage {
         try await Task.detached(priority: .userInitiated) {
             try autoreleasepool {
                 guard !data.isEmpty, data.count <= maximumInputBytes else { throw WallpaperError.tooLarge }
                 guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { throw WallpaperError.unreadable }
-                return UIImage(cgImage: try thumbnail(source))
+                return UIImage(cgImage: try thumbnail(source, maxPixelSize: maxPixelSize))
             }
         }.value
     }
@@ -131,7 +131,7 @@ enum CoveWallpaperFiles {
         }.value
     }
 
-    private static func thumbnail(_ source: CGImageSource) throws -> CGImage {
+    private static func thumbnail(_ source: CGImageSource, maxPixelSize: Int = maximumPixelSize) throws -> CGImage {
         guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
               let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
@@ -140,7 +140,7 @@ enum CoveWallpaperFiles {
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                       kCGImageSourceCreateThumbnailWithTransform: true,
                                       kCGImageSourceShouldCacheImmediately: true,
-                                      kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize]
+                                      kCGImageSourceThumbnailMaxPixelSize: maxPixelSize]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
               image.width <= maximumPixelSize, image.height <= maximumPixelSize else { throw WallpaperError.unreadable }
         return image

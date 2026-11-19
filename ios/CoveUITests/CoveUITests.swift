@@ -89,7 +89,7 @@ final class CoveUITests: XCTestCase {
             XCTAssertTrue(tabBar.buttons["对话"].isSelected)
             XCTAssertFalse(app.otherElements["cove.tabBar"].exists)
             XCTAssertLessThan(input.frame.maxY, tabBar.frame.minY)
-            for identifier in ["chat.search", "chat.terminal", "chat.conversations"] {
+            for identifier in ["chat.identity", "chat.terminal", "chat.conversations"] {
                 XCTAssertTrue(app.buttons[identifier].isHittable)
             }
             attachScreenshot("ios27-native-chat-\(appearance)")

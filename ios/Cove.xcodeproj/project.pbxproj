@@ -31,6 +31,8 @@
 		1F0E2792551EFBF438D73C53 /* CoveUsagePresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A71683D24D97740DC075080 /* CoveUsagePresentation.swift */; };
 		1FA56801FC5988232DBEA450 /* CoveBluetoothConnectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A661FA4DF8772185D8231F8D /* CoveBluetoothConnectionTests.swift */; };
 		239D19F3ECFC5FF1E8F161CA /* CoveDeviceBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BE1A24F515B8F12A86203E9 /* CoveDeviceBridge.swift */; };
+		B4DA11E00CC0471783566913 /* CoveAtelierStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4DA11E00CC0471783566912 /* CoveAtelierStyle.swift */; };
+		B4DA11E00CC0471783566911 /* CoveImageBoard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4DA11E00CC0471783566910 /* CoveImageBoard.swift */; };
 		2418886D604D3962A0BB58F6 /* CoveWallpaper.swift in Sources */ = {isa = PBXBuildFile; fileRef = D95A2B19D3A5FB9101B8014B /* CoveWallpaper.swift */; };
 		26B319B1B9A2EB4E1CADC7A8 /* CoveHealthArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = D62D402FD72123871B81EBD1 /* CoveHealthArchive.swift */; };
 		29B94667AD0243F04B82A13B /* CoveVoiceRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8145A38DB2FA6FAB24F979C3 /* CoveVoiceRecorder.swift */; };
@@ -274,6 +276,8 @@
 		D193C9251C27684E5FB74F3E /* CoveTerminalScrollUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveTerminalScrollUITests.swift; sourceTree = "<group>"; };
 		D2A4CC64432E931CF27015FC /* CoveTerminalModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveTerminalModel.swift; sourceTree = "<group>"; };
 		D62D402FD72123871B81EBD1 /* CoveHealthArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveHealthArchive.swift; sourceTree = "<group>"; };
+		B4DA11E00CC0471783566912 /* CoveAtelierStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveAtelierStyle.swift; sourceTree = "<group>"; };
+		B4DA11E00CC0471783566910 /* CoveImageBoard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveImageBoard.swift; sourceTree = "<group>"; };
 		D95A2B19D3A5FB9101B8014B /* CoveWallpaper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveWallpaper.swift; sourceTree = "<group>"; };
 		DA1B31F88594576409BA1DCA /* LocationSharing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationSharing.swift; sourceTree = "<group>"; };
 		DB1B4AC59DA3969214383F5A /* CoveChatStyleUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoveChatStyleUITests.swift; sourceTree = "<group>"; };
@@ -406,6 +410,8 @@
 				E43B0D50A2CFC029599E19D9 /* CoveVoiceWaveform.swift */,
 				FA85F089FB97ECAAB5AE2569 /* CoveWallet.swift */,
 				8592E8CAE8A865381A1F5EBB /* CoveWalletView.swift */,
+				B4DA11E00CC0471783566912 /* CoveAtelierStyle.swift */,
+				B4DA11E00CC0471783566910 /* CoveImageBoard.swift */,
 				D95A2B19D3A5FB9101B8014B /* CoveWallpaper.swift */,
 				D111C10795EC056A0C62B2E3 /* CoveWeatherAttribution.swift */,
 				23F767BFBF3414DFE4C6C6E1 /* CoveWeatherAttributionView.swift */,
@@ -756,6 +762,8 @@
 				06233CBF369BFCE7F2EE8E29 /* CoveVoiceWaveform.swift in Sources */,
 				DB6080E911DC0CFCEABD3551 /* CoveWallet.swift in Sources */,
 				9079C5FF9067CA176FF5F957 /* CoveWalletView.swift in Sources */,
+				B4DA11E00CC0471783566913 /* CoveAtelierStyle.swift in Sources */,
+				B4DA11E00CC0471783566911 /* CoveImageBoard.swift in Sources */,
 				2418886D604D3962A0BB58F6 /* CoveWallpaper.swift in Sources */,
 				7940CCBDB18860BDEA97018F /* CoveWeatherAttribution.swift in Sources */,
 				8C76157ABEA3F7C6ED6B3C20 /* CoveWeatherAttributionView.swift in Sources */,
@@ -946,7 +954,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 86;
+				CURRENT_PROJECT_VERSION = 100;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -1014,7 +1022,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 86;
+				CURRENT_PROJECT_VERSION = 100;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_NS_ASSERTIONS = NO;

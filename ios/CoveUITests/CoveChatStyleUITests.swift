@@ -332,6 +332,104 @@ final class CoveChatStyleUITests: XCTestCase {
                           "Reopened keyboard must keep the latest message above the composer.")
     }
 
+    func testIndependentImageBoardAndCompactLauncher() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview", "--chat-send-qa"]
+        app.launch()
+        let brush = app.buttons["chat.imageBoard"]
+        XCTAssertTrue(brush.waitForExistence(timeout: 15))
+        brush.tap()
+        let close = app.buttons["board.collapse"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        let model = app.buttons["board.model"]
+        XCTAssertTrue(model.isHittable)
+        model.tap()
+        app.buttons["gpt-image-1-mini"].firstMatch.tap()
+        let prompt = app.descendants(matching: .any).matching(identifier: "board.prompt").firstMatch
+        XCTAssertTrue(prompt.isHittable)
+        prompt.tap(); prompt.typeText("garden")
+        XCTAssertFalse(app.buttons["生成"].isEnabled)
+        close.tap()
+        let chat = app.textFields["chat.input"]
+        chat.tap(); chat.typeText("chat draft")
+        XCTAssertFalse(brush.isHittable)
+        app.buttons["chat.conversations"].tap(); app.buttons["chat.menu.imageBoard"].tap()
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertTrue((prompt.value as? String)?.contains("garden") == true)
+        close.tap()
+        XCTAssertEqual(chat.value as? String, "chat draft")
+    }
+
+    func testCompletedArtworkReopensMinimizedAtelier() {
+        continueAfterFailure = false
+        let app = XCUIApplication(); app.launchArguments = ["--preview", "--board-result-qa"]; app.launch()
+        let brush = app.buttons["chat.imageBoard"]
+        XCTAssertTrue(brush.waitForExistence(timeout: 12)); brush.tap()
+        let close = app.buttons["board.collapse"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertLessThan(close.frame.midY, app.frame.height * 0.39)
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Atelier · paper and shell"; shot.lifetime = .keepAlways; add(shot)
+        app.buttons["board.primary"].tap()
+        XCTAssertTrue(app.buttons["board.primary"].label.contains("回聊天等画")); app.buttons["board.primary"].tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 3))
+        let art = app.descendants(matching: .any)["board.artwork"].firstMatch
+        XCTAssertTrue(art.waitForExistence(timeout: 10)); XCTAssertTrue(close.isHittable)
+        close.tap(); XCTAssertTrue(close.waitForNonExistence(timeout: 4)); XCTAssertTrue(brush.isHittable)
+    }
+
+    private func exercisePhotoSave(allow: Bool) {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.resetAuthorizationStatus(for: .photos)
+        app.launchArguments = ["--preview", "--board-result-qa"]; app.launch()
+        let brush = app.buttons["chat.imageBoard"]
+        XCTAssertTrue(brush.waitForExistence(timeout: 12)); brush.tap()
+        let primary = app.buttons["board.primary"]
+        XCTAssertTrue(primary.waitForExistence(timeout: 5)); primary.tap(); primary.tap()
+        let save = app.buttons["board.saveToPhotos"]
+        XCTAssertTrue(save.waitForExistence(timeout: 12)); XCTAssertFalse(app.buttons["存入文件"].exists)
+        let alert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
+        XCTAssertFalse(alert.exists); save.tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        let pattern = allow ? "^(Allow|OK|Add Photos Only|Allow Adding Photos|允许.*|仅添加照片|好)$" : "^(Don.t Allow|不允许|不允許)$"
+        let button = alert.buttons.matching(NSPredicate(format: "label MATCHES[c] %@", pattern)).firstMatch
+        XCTAssertTrue(button.exists, alert.debugDescription); button.tap()
+        if allow {
+            let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@ AND enabled == false", "已保存到相册"), object: save)
+            XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 8), .completed)
+        } else {
+            XCTAssertTrue(app.staticTexts["board.photoSaveError"].waitForExistence(timeout: 5))
+            XCTAssertTrue(save.isEnabled); XCTAssertEqual(save.label, "保存到相册")
+        }
+        XCTAssertTrue(app.descendants(matching: .any)["board.artwork"].firstMatch.exists)
+    }
+    func testPhotoSaveAllowed() { exercisePhotoSave(allow: true) }
+    func testPhotoSaveDenied() { exercisePhotoSave(allow: false) }
+
+    func testAvatarAndNameShareTheScreenCenter() {
+        let app = XCUIApplication()
+        // Filled history exercises the live scroll-edge material behind the header.
+        app.launchArguments = ["--preview", "--stress"]
+        app.launch()
+        let title = app.buttons["chat.identity"]
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        XCTAssertEqual(title.frame.midX, app.frame.midX, accuracy: 2)
+        XCTAssertTrue(title.isHittable)
+        let left = app.buttons["chat.terminal"], right = app.buttons["chat.conversations"]
+        XCTAssertTrue(left.isHittable && right.isHittable)
+        XCTAssertLessThan(left.frame.maxX, title.frame.minX)
+        XCTAssertLessThan(title.frame.maxX, right.frame.minX)
+        XCTAssertEqual(title.frame.width, 144, accuracy: 2)
+        // Native toolbar AX buttons report the inner label, not their glass bounds.
+        XCTAssertEqual(title.frame.height, 44, accuracy: 1)
+        XCTAssertTrue((title.value as? String)?.hasPrefix("最近活跃 ") == true)
+        XCTAssertFalse(app.buttons["chat.search"].exists)
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Cove · floating identity"; shot.lifetime = .keepAlways; add(shot)
+        right.tap(); app.buttons["chat.search"].tap()
+        XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 5))
+    }
+
     func testTimestampOutsideCompactBubbleAndTerminalEntry() {
         continueAfterFailure = false
         let app = XCUIApplication()

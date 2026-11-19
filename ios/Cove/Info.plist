@@ -19,7 +19,7 @@
   <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
   <key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
   <key>NSPhotoLibraryUsageDescription</key><string>在你打开附件面板并允许后显示照片网格，供你选择发送。你可以只允许选定的照片；只有你点发送的图片才会上传。</string>
-  <key>NSPhotoLibraryAddUsageDescription</key><string>仅在你选择保存旅行照片时，将生成的图片保存到相册。</string>
+  <key>NSPhotoLibraryAddUsageDescription</key><string>仅在你点保存时，将画板作品或旅行照片添加到你的相册。</string>
   <key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key><true/>
   <key>NSLocationWhenInUseUsageDescription</key><string>用于发送位置；开启持续授权后，Assistant 可按需请求一次新位置，App 使用期间自动回传。不会持续追踪。</string>
   <key>NSLocationAlwaysAndWhenInUseUsageDescription</key><string>在你主动开启家或公司围栏后，让系统在后台检测进出，并把地点标签、范围和状态时间分享给你配置的助手；不持续上传移动路线。</string>

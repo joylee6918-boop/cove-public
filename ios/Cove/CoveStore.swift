@@ -830,7 +830,7 @@ final class CoveStore: ObservableObject {
     }
 
     @discardableResult
-    func sendAttachments(files: [CoveOutgoingFile], caption: String? = nil, expectedConversationID: String? = nil, waitForDelivery: Bool = true) async -> Bool {
+    func sendAttachments(files: [CoveOutgoingFile], caption: String? = nil, expectedConversationID: String? = nil, waitForDelivery: Bool = true, preserveComposer: Bool = false) async -> Bool {
         guard !previewMode else { errorMessage = "退出界面预览后才能发送附件。"; return false }
         guard canSendMessages else { errorMessage = "先在设置里连接 Cove。"; return false }
         guard expectedConversationID == nil || expectedConversationID == activeConversationID else {
@@ -845,8 +845,8 @@ final class CoveStore: ObservableObject {
         do {
             if activeConversationID.isEmpty { createLocalConversation() }
             let context = activeConversationID
-            let attachedDraft = caption ?? draft
-            let quote = replyToMessageID
+            let attachedDraft = caption ?? (preserveComposer ? "" : draft)
+            let quote = preserveComposer ? nil : replyToMessageID
             var attached: [ChatAttachment] = []
             for file in files {
                 let id = UUID().uuidString
@@ -858,10 +858,10 @@ final class CoveStore: ObservableObject {
             let message = ChatMessage(id: UUID().uuidString, conversationID: context, role: "user", text: attachedDraft.trimmingCharacters(in: .whitespacesAndNewlines), createdAt: Date(), status: "pending", replyTo: quote, attachments: attached, travelSceneID: travel.sceneID(conversation: context))
             cache.messages.append(message)
             queuedID = message.id
-            cache.drafts[context] = ""
+            cache.drafts[context] = preserveComposer ? draft : ""
             try persistOrThrow()
             queuedID = nil
-            draft = ""; replyToMessageID = nil
+            if !preserveComposer { draft = ""; replyToMessageID = nil }
             showCurrentMessages()
             errorMessage = nil
             if waitForDelivery { await flushOutbox() }
@@ -2409,6 +2409,49 @@ final class CoveStore: ObservableObject {
             "conversationID": conversation, "journeyID": journeyID, "photoID": photoID, "requestID": requestID])
     }
 
+    lazy var imageBoard = CoveImageBoardModel()
+    var imageBoardScope: String? {
+        if previewMode { return "preview" }
+        guard let connectedURL, !connectedToken.isEmpty else { return nil }
+        return SHA256.hash(data: Data((connectedURL.absoluteString + "\n" + connectedToken).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    func boardModels() async throws -> [CoveBoardModelOption] {
+        guard !previewMode, isConnected else { throw CoveError.message("连接 Cove 后可读取绘图模型。") }
+        let list: CoveBoardModelList = try await request("v1/image-board/models")
+        return list.models
+    }
+
+    func boardSubmit(id: String, model: String, prompt: String, reference: Data?) async throws -> CoveBoardJob {
+        guard !previewMode, isConnected, UUID(uuidString: id) != nil else { throw CoveError.message("请连接 Cove 后再生成。") }
+        var body: [String: Any] = ["id": id, "model": model, "prompt": prompt]
+        if let reference {
+            guard reference.count <= 2 * 1024 * 1024 else { throw CoveError.message("参考图过大。") }
+            body["reference"] = reference.base64EncodedString()
+        }
+        return try await request("v1/image-board/jobs", method: "POST", body: body)
+    }
+
+    func boardJob(_ id: String) async throws -> CoveBoardJob {
+        guard !previewMode, isConnected, UUID(uuidString: id) != nil else { throw CoveError.message("无法查询绘图任务。") }
+        return try await request("v1/image-board/jobs/" + id)
+    }
+
+    func boardImage(_ id: String) async throws -> CoveBoardImage {
+        guard !previewMode, isConnected, UUID(uuidString: id) != nil else { throw CoveError.message("无法读取画板图片。") }
+        let image: CoveBoardImage = try await request("v1/image-board/jobs/" + id + "/image")
+        guard ["image/png", "image/jpeg", "image/webp"].contains(image.mime), !image.data.isEmpty,
+              image.data.count <= 10 * 1024 * 1024 else { throw CoveError.message("画板返回的图片无效。") }
+        return image
+    }
+
+    func boardSend(_ image: CoveBoardImage, conversation: String) async -> Bool {
+        guard !conversation.isEmpty, let ext = ["image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"][image.mime] else { return false }
+        return await sendAttachments(files: [.init(data: image.data, filename: "画板作品." + ext, mime: image.mime)], caption: "",
+                                     expectedConversationID: conversation, waitForDelivery: false, preserveComposer: true)
+    }
+
     private func request<T: Decodable>(_ path: String, method: String = "GET", body: [String: Any]? = nil, query: [URLQueryItem] = []) async throws -> T {
         try Task.checkCancellation()
         let requestGeneration = generation
@@ -2823,6 +2866,13 @@ private struct HealthHistoryEnvelope: Decodable { let snapshots: [HealthSnapshot
 private struct SyncEnvelope: Decodable { let ok: Bool; let syncedAt: Date }
 private struct HealthUploadEnvelope: Decodable { let snapshot: HealthSnapshot; let syncedAt: Date }
 private struct OKEnvelope: Decodable { let ok: Bool }
+struct CoveBoardModelOption: Identifiable, Decodable, Hashable {
+    let id: String, title: String, supportsReference: Bool, available: Bool
+}
+private struct CoveBoardModelList: Decodable { let models: [CoveBoardModelOption] }
+struct CoveBoardJob: Decodable { let id: String, status: String, error: String? }
+struct CoveBoardImage: Decodable { let mime: String, data: Data }
+
 struct CoveHTTPError: LocalizedError {
     let status: Int
     let message: String
