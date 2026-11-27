@@ -19,6 +19,7 @@ from memory_calendar import snapshot as read_memory_calendar, CalendarError as M
 from app_events import AppEvents, MAX_BODY as APP_EVENT_MAX_BODY
 from travel_bridge import TravelBridge
 from wallet import Wallet
+from account_resets import AccountResets
 ID = re.compile(r'^[A-Za-z0-9_.-]{1,160}$')
 
 
@@ -72,7 +73,10 @@ class Application:
         self.store, self.token, self.runtime = store, token, runtime
         self.travel = TravelBridge(store)
         self.wallet = Wallet(store.directory)
+        # Open the independent board only on its first owner-authenticated request.
+        # A provider configuration error must never prevent chat from starting.
         self.image_board = None
+        self.account_resets = AccountResets(store.directory)
         from cove_location import CoveLocation
         self.location = CoveLocation(store)
         if runtime is not None:
@@ -342,6 +346,7 @@ class Application:
         if self.image_board is not None:
             self.image_board.close()
         self.wallet.close()
+        self.account_resets.close()
         self.location.data.close()
         self.location.geofences.close()
 
@@ -723,6 +728,16 @@ class Application:
                         return pulse_dashboard(app.pulse_path, str(app.store.directory / 'cove.sqlite3'))
                     except PulseReadError as exc:
                         raise APIError(503, str(exc))
+                if path in ('/v1/usage/reset', '/v1/usage/reset-operation'):
+                    if url.query:
+                        raise APIError(400, '重置卡接口不接受查询参数')
+                    if not app.runtime:
+                        raise APIError(503, 'Codex 运行时未配置')
+                    if method == 'GET' and path == '/v1/usage/reset-operation':
+                        return app.account_resets.status(app.runtime)
+                    if method == 'POST' and path == '/v1/usage/reset':
+                        return app.account_resets.consume(app.runtime, self.body(2048))
+                    raise APIError(405, '重置卡请求方式无效')
                 if method == 'GET' and path == '/v1/usage':
                     try:
                         if not app.runtime:

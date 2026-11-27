@@ -73,10 +73,10 @@ class GeofenceTests(unittest.TestCase):
     def test_initial_reconcile_not_arrival_and_no_model_jobs(self):
         self.enable(); self.fences.accept(self.event(kind='initial'))
         self.assertEqual(self.fences.status()['latest'][0]['kind'], 'initial')
-        self.assertIn('不是刚刚到达', self.fences.context())
+        self.assertEqual(self.fences.context(), '')
         self.assertNotIn('latitude', self.fences.context())
         tables = [r[0] for r in self.fences.db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        self.assertEqual(set(tables), {'fence_access', 'fence_events'})
+        self.assertEqual(set(tables), {'fence_access', 'fence_events', 'fence_pending'})
 
     def test_boundary_jitter_retains_latest_with_uncertainty(self):
         self.enable(); self.fences.accept(self.event())
@@ -84,6 +84,46 @@ class GeofenceTests(unittest.TestCase):
         self.fences.accept(self.event(id='exit', sequence=2, state='outside'))
         latest = self.fences.status()['latest'][0]
         self.assertEqual(latest['state'], 'outside'); self.assertTrue(latest['boundaryUncertain'])
+
+    def test_one_shot_observations_and_independent_consumers(self):
+        self.enable()
+        other = Geofences(Path(self.temp.name)/'second-instance.sqlite', clock=lambda: self.now)
+        self.addCleanup(other.close)
+        other.configure(dict(self.config(), expectedRevision=other.access()['revision']))
+        for n, (place, state, action) in enumerate([
+                ('home','outside','出门'), ('work','inside','到公司'),
+                ('work','outside','离开公司'), ('home','inside','到家')], 1):
+            self.now += 600
+            e = self.event(id=str(n), sequence=n, placeID=place, state=state)
+            for consumer in (self.fences, other):
+                consumer.accept(e)
+                consumer.status()  # opening settings must not acknowledge
+            for consumer in (other, self.fences):
+                self.assertIn(action, consumer.context())
+                consumer.accept(e)  # offline retry after a lost phone ACK
+                self.assertEqual('', consumer.context())
+        self.fences.close(); self.fences = Geofences(self.path, clock=lambda: self.now)
+        self.assertEqual('', self.fences.context())
+
+    def test_filter_old_reconcile_and_uncertain(self):
+        self.enable()
+        self.fences.accept(self.event())
+        self.now += 20
+        self.fences.accept(self.event(id='out', sequence=2, state='outside'))
+        self.assertEqual('', self.fences.context())  # superseded entry and jittery exit
+        self.now += 300
+        self.fences.accept(self.event(id='re', sequence=3, kind='reconcile', state='outside'))
+        self.assertEqual('', self.fences.context())
+        self.fences.accept(self.event(id='work', sequence=4, placeID='work'))
+        self.now += 901
+        self.assertEqual('', self.fences.context())
+
+    def test_pending_survives_restart_same_state_reconcile(self):
+        self.enable(); self.fences.accept(self.event())
+        self.fences.accept(self.event(id='re', sequence=2, kind='reconcile'))
+        self.fences.close(); self.fences = Geofences(self.path, clock=lambda: self.now)
+        self.assertIn('到家', self.fences.context())
+        self.assertEqual('', self.fences.context())
 
     def test_timestamp_and_schema_validation(self):
         self.enable()

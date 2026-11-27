@@ -112,11 +112,11 @@ final class CoveFileUITests: XCTestCase {
         screenshot("pdf-preview")
         attachHierarchy("pdf-loaded-hierarchy")
         app.buttons["attachment.done"].tap()
-        XCTAssertTrue(app.textFields["chat.input"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.textViews["chat.input"].waitForExistence(timeout: 3))
     }
 
     func testAttachmentPanelSwitchesCategoryWithoutSending() throws {
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 3))
         input.tap()
         input.typeText("附件面板草稿")

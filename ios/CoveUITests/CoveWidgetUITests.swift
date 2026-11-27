@@ -13,7 +13,7 @@ import XCTest
         reveal(read, in: history, older: true)
         XCTAssertTrue(read.isHittable)
         read.tap()
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         input.tap(); input.typeText("draft stays")
         let next = app.buttons["widget.button.next"]
         reveal(next, in: history, older: false)

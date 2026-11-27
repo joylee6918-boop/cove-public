@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		FECE00000000000000000003 /* TouchSpace in Frameworks */ = {isa = PBXBuildFile; productRef = FECE00000000000000000002; };
 		0015DE986BEEB580A0741169 /* HomeMemoriesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A611BE440F2F63E110100D9C /* HomeMemoriesTests.swift */; };
 		0217A9E1B27B1476A6C64B06 /* CoveFileUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F5F2C5F063975ECDB146644 /* CoveFileUITests.swift */; };
 		042F1FFB8A88DE83A5171D2B /* CoveWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25969E77CE08B8187A14E8AD /* CoveWidget.swift */; };
@@ -309,6 +310,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				FECE00000000000000000003 /* TouchSpace in Frameworks */,
 				9044FA29F9A6F9A1F6CE6D65 /* MarkdownUI in Frameworks */,
 				E9E1477F1A9060DD1D159F01 /* Highlighter in Frameworks */,
 				3060238F16062180AD630B97 /* cmark-gfm in Frameworks */,
@@ -549,6 +551,7 @@
 			);
 			name = Cove;
 			packageProductDependencies = (
+				FECE00000000000000000002 /* TouchSpace */,
 				AA4308B4590A9191BF3B02A6 /* MarkdownUI */,
 				053FFDFFEB33EFE5C823B52A /* Highlighter */,
 				7E5EFD2583E0FDBA9297A78C /* cmark-gfm */,
@@ -611,6 +614,7 @@
 			mainGroup = C9FEA9CC9BB1A551032527B2;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
+				FECE00000000000000000001 /* TouchSpace */,
 				4E6C6DEAB2776F7E9E599572 /* XCRemoteSwiftPackageReference "HighlighterSwift" */,
 				23A61924625B27EB21E26AFD /* XCRemoteSwiftPackageReference "swift-markdown-ui" */,
 				11D68943D320DAF828965C49 /* XCRemoteSwiftPackageReference "WebRTC" */,
@@ -954,7 +958,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 101;
+				CURRENT_PROJECT_VERSION = 112;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -1022,7 +1026,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 101;
+				CURRENT_PROJECT_VERSION = 112;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_NS_ASSERTIONS = NO;
@@ -1124,7 +1128,12 @@
 		};
 /* End XCRemoteSwiftPackageReference section */
 
+/* Begin XCLocalSwiftPackageReference section */
+		FECE00000000000000000001 /* TouchSpace */ = {isa = XCLocalSwiftPackageReference; relativePath = Packages/TouchSpace; };
+/* End XCLocalSwiftPackageReference section */
+
 /* Begin XCSwiftPackageProductDependency section */
+		FECE00000000000000000002 /* TouchSpace */ = {isa = XCSwiftPackageProductDependency; package = FECE00000000000000000001; productName = TouchSpace; };
 		053FFDFFEB33EFE5C823B52A /* Highlighter */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 4E6C6DEAB2776F7E9E599572 /* XCRemoteSwiftPackageReference "HighlighterSwift" */;

@@ -15,7 +15,7 @@ final class CoveLaunchHugUITests: XCTestCase {
         _ = overlay.waitForExistence(timeout: 1)
         XCTAssertTrue(overlay.waitForNonExistence(timeout: 4))
         XCTAssertTrue(app.scrollViews["chat.history"].waitForExistence(timeout: 4))
-        XCTAssertTrue(app.textFields["chat.input"].isHittable)
+        XCTAssertTrue(app.textViews["chat.input"].isHittable)
     }
 
     func testBackgroundReturnDoesNotReplayOverlay() {

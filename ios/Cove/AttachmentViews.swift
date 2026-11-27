@@ -317,14 +317,14 @@ private struct CoveAttachmentPreview: View {
                         .accessibilityLabel("分享或保存到文件").accessibilityIdentifier("attachment.share")
                 }
             }
-        }.sheet(isPresented: $showShare) { CoveShareSheet(url: url) }
+        }.sheet(isPresented: $showShare) { CoveShareSheet(items: [url]) }
     }
 }
 
-private struct CoveShareSheet: UIViewControllerRepresentable {
-    let url: URL
+struct CoveShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

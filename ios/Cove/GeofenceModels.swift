@@ -56,7 +56,11 @@ struct GeofenceArchive: Codable, Equatable {
         guard enabled, places.contains(where: { $0.id == placeID }), ["inside", "outside"].contains(state),
               ["initial", "transition", "reconcile"].contains(kind) else { return }
         if let last = states[placeID], last.state == state {
-            if kind == "transition" || date.timeIntervalSince(last.date ?? date) < 60 { return }
+            if kind == "transition" {
+                // A snapshot may still be unconfirmed on the server. Forward the
+                // native crossing; the server deduplicates already-confirmed edges.
+                if last.kind == "transition" { return }
+            } else if date.timeIntervalSince(last.date ?? date) < 60 { return }
         }
         sequence += 1
         let value = GeofenceEvent(id: UUID().uuidString.lowercased(), revision: revision, deviceID: deviceID,

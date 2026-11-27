@@ -29,7 +29,7 @@ final class CoveHistorySearchUITests: XCTestCase {
         XCTAssertTrue(latest.isHittable)
         latest.tap()
         XCTAssertTrue(app.otherElements["chat.bubble.stress-599"].isHittable)
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         input.tap(); input.typeText("After search")
         app.buttons["chat.send"].tap()
         let reply = app.staticTexts["本地模拟回复：After search"]

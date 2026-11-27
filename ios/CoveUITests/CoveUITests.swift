@@ -9,7 +9,7 @@ final class CoveUITests: XCTestCase {
         app = XCUIApplication()
         app.launchArguments = ["--preview"]
         app.launch()
-        XCTAssertTrue(app.textFields["chat.input"].waitForExistence(timeout: 10), "Cold launch must open the center dialogue tab.")
+        XCTAssertTrue(app.textViews["chat.input"].waitForExistence(timeout: 10), "Cold launch must open the center dialogue tab.")
         XCTAssertTrue(app.staticTexts["示例预览 · 数据不会上传"].exists)
     }
 
@@ -39,9 +39,9 @@ final class CoveUITests: XCTestCase {
                 app.segmentedControls.buttons["感受"].tap()
                 XCTAssertTrue(app.staticTexts["心里的倾向"].exists)
             case "tab.chat":
-                XCTAssertTrue(app.textFields["chat.input"].waitForExistence(timeout: 3))
-                XCTAssertTrue(app.textFields["chat.input"].isHittable)
-                XCTAssertLessThan(app.textFields["chat.input"].frame.maxY,
+                XCTAssertTrue(app.textViews["chat.input"].waitForExistence(timeout: 3))
+                XCTAssertTrue(app.textViews["chat.input"].isHittable)
+                XCTAssertLessThan(app.textViews["chat.input"].frame.maxY,
                                   app.tabBars.firstMatch.frame.minY)
                 let send = app.buttons["chat.send"]
                 XCTAssertFalse(send.exists && send.isEnabled, "Preview must never expose an enabled real-message send action.")
@@ -81,7 +81,7 @@ final class CoveUITests: XCTestCase {
             app.terminate()
             app.launchArguments = ["--preview", "-cove.appearance", appearance]
             app.launch()
-            let input = app.textFields["chat.input"]
+            let input = app.textViews["chat.input"]
             XCTAssertTrue(input.waitForExistence(timeout: 10))
             let tabBar = app.tabBars.firstMatch
             XCTAssertTrue(tabBar.waitForExistence(timeout: 5))
@@ -136,7 +136,7 @@ final class CoveUITests: XCTestCase {
         XCTAssertTrue(reply.waitForExistence(timeout: 3), "Long pressing a message must expose quote reply.")
         reply.tap()
         XCTAssertTrue(app.staticTexts["回复 用户"].waitForExistence(timeout: 3))
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         input.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
         // XCTest's bulk Unicode injection can drop characters while the native
@@ -169,7 +169,7 @@ final class CoveUITests: XCTestCase {
         XCTAssertEqual(input.value as? String, "引用预览测试", "Cancelling the quote must preserve the draft.")
         try tapTab("tab.home", label: "家")
         try tapTab("tab.chat", label: "对话")
-        XCTAssertEqual(app.textFields["chat.input"].value as? String, "引用预览测试", "Switching tabs must preserve the draft.")
+        XCTAssertEqual(app.textViews["chat.input"].value as? String, "引用预览测试", "Switching tabs must preserve the draft.")
         attachScreenshot("quote-dismissed")
         attachHierarchy("quote-hierarchy")
     }
@@ -191,7 +191,7 @@ final class CoveUITests: XCTestCase {
         let latest = app.otherElements["chat.bubble.stress-599"].staticTexts
             .matching(NSPredicate(format: "label BEGINSWITH %@", "历史示例 600")).firstMatch
         let timestamp = app.staticTexts["chat.timestamp.stress-599"]
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         XCTAssertTrue(latest.waitForExistence(timeout: 10))
         waitForLatestAboveComposer(latest, timestamp: timestamp, input: input)
         XCTAssertTrue(input.isHittable)
@@ -237,7 +237,7 @@ final class CoveUITests: XCTestCase {
         let latest = app.otherElements["chat.bubble.stress-599"].staticTexts
             .matching(NSPredicate(format: "label BEGINSWITH %@", "历史示例 600")).firstMatch
         let timestamp = app.staticTexts["chat.timestamp.stress-599"]
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         XCTAssertTrue(history.waitForExistence(timeout: 10))
         XCTAssertTrue(latest.waitForExistence(timeout: 10))
         waitForLatestAboveComposer(latest, timestamp: timestamp, input: input)
@@ -277,7 +277,7 @@ final class CoveUITests: XCTestCase {
         let latest = app.otherElements["chat.bubble.stress-599"].staticTexts
             .matching(NSPredicate(format: "label BEGINSWITH %@", "历史示例 600")).firstMatch
         let timestamp = app.staticTexts["chat.timestamp.stress-599"]
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         XCTAssertTrue(history.waitForExistence(timeout: 10))
         XCTAssertTrue(latest.waitForExistence(timeout: 10))
         waitForLatestAboveComposer(latest, timestamp: timestamp, input: input)
@@ -342,7 +342,7 @@ final class CoveUITests: XCTestCase {
         expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: newest)
         waitForExpectations(timeout: 8)
         XCTAssertTrue(newest.isHittable, "The 600-message preview must initially open at its newest message.")
-        XCTAssertLessThan(newest.frame.maxY, app.textFields["chat.input"].frame.minY,
+        XCTAssertLessThan(newest.frame.maxY, app.textViews["chat.input"].frame.minY,
                           "The newest message body must be above the composer, not behind it.")
         XCTAssertTrue(newest.label.hasPrefix("历史示例 600"))
         if markdown {
@@ -364,7 +364,7 @@ final class CoveUITests: XCTestCase {
         XCTAssertTrue(returnToLatest.isHittable)
         attachScreenshot("\(screenshotPrefix)-reading-history")
 
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         input.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
         XCTAssertTrue(input.isHittable)
@@ -427,7 +427,7 @@ final class CoveUITests: XCTestCase {
         app.buttons["wallpaper.apply"].tap()
         XCTAssertTrue(entry.waitForExistence(timeout: 5))
         try tapTab("tab.chat", label: "对话")
-        XCTAssertTrue(app.textFields["chat.input"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.textViews["chat.input"].waitForExistence(timeout: 3))
     }
 
     private func wallpaperChoice(_ identifier: String) -> XCUIElement {

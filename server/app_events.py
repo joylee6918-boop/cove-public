@@ -94,6 +94,11 @@ class AppEvents:
         with self.lock:
             self.db.close()
 
+    def _expire(self, now):
+        # The phone's replay horizon is also Cove's raw activity retention horizon.
+        # This is the independent activity DB, never CCC or chat history.
+        self.db.execute('DELETE FROM events WHERE stamp < ?', (now - MAX_QUEUED_DELAY_SECONDS,))
+
     def ingest(self, body, *, queued=False):
         if not self.configured:
             raise APIError(503, 'Cove 独立快捷指令尚未配置')
@@ -107,6 +112,7 @@ class AppEvents:
                 raise APIError(400, '队列只接收已配置的八个 App')
         current = self.clock()
         with self.lock, self.db:
+            self._expire(current.timestamp())
             old = self.db.execute('SELECT * FROM events WHERE id=?', (event['id'],)).fetchone()
             if old:
                 # A pre-existing legacy alias keeps its exact stored identity.
@@ -134,7 +140,8 @@ class AppEvents:
     def summary(self, day, time_zone):
         start, end = day_bounds(day, time_zone)
         # A bounded surrounding window permits proven cross-midnight pairs.
-        with self.lock:
+        with self.lock, self.db:
+            self._expire(self.clock().timestamp())
             rows = self.db.execute('SELECT app,action,stamp FROM events WHERE stamp>=? AND stamp<? '
                                    "ORDER BY stamp, CASE action WHEN 'open' THEN 0 ELSE 1 END,id",
                                    (start - MAX_SESSION_SECONDS, end + MAX_SESSION_SECONDS)).fetchall()

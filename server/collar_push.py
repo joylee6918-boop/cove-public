@@ -6,6 +6,7 @@ The bridge owns the durable claim for measurement alerts before calling send().
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import uuid
 class WatchPush:
     def __init__(self, env=None, runner=None, signer=None):
         env = os.environ if env is None else env
+        self.recipient_hash = env.get('COLLAR_COVE_APNS_RECIPIENT_SHA256')
         self.team = env.get('COLLAR_COVE_APNS_TEAM_ID', '')
         self.key_id = env.get('COLLAR_COVE_APNS_KEY_ID', '')
         self.key_path = env.get('COLLAR_COVE_APNS_KEY_PATH', '')
@@ -47,9 +49,13 @@ class WatchPush:
             rows = json.loads(self.tokens_path.read_text())
             if not isinstance(rows, list):
                 return []
-            return sorted({row['token'] for row in rows if isinstance(row, dict)
-                           and isinstance(row.get('token'), str)
-                           and re.fullmatch(r'[0-9a-fA-F]{32,512}', row['token'])})
+            tokens = {row['token'] for row in rows if isinstance(row, dict)
+                      and isinstance(row.get('token'), str)
+                      and re.fullmatch(r'[0-9a-fA-F]{32,512}', row['token'])}
+            if self.recipient_hash is not None:
+                # A missing match (e.g. after re-pairing) must never select another watch.
+                tokens = {t for t in tokens if hashlib.sha256(t.encode('ascii')).hexdigest() == self.recipient_hash}
+            return sorted(tokens)
         except (OSError, ValueError):
             return []
 
@@ -82,19 +88,25 @@ class WatchPush:
                                   '--show-error', '--proxy', '', '--proto', '=https',
                                   '--connect-timeout', '3', '--max-time', '5',
                                   '--max-filesize', '4096', '--request', 'POST',
-                                  '--write-out', '\n%{http_code}', '--config', '-'],
+                                  '--write-out', '\n%{http_code}:%header{apns-unique-id}',
+                                  '--config', '-'],
                                  input=config, capture_output=True, text=True, timeout=6)
             if result.returncode:
                 return {'status': 'unknown', 'apnsID': identifier}
-            raw, code = result.stdout.rsplit('\n', 1)
+            raw, summary = result.stdout.rsplit('\n', 1)
+            code, _, lookup_id = summary.partition(':')
+            receipt = {'apnsID': identifier}
+            # Apple's development Delivery Log key is distinct from our outbound apns-id.
+            # Missing/invalid metadata must not turn an accepted send into a retry.
+            if re.fullmatch(r'[A-Za-z0-9._~+/=:-]{1,256}', lookup_id):
+                receipt['apnsUniqueID'] = lookup_id
             if code == '200':
-                return {'status': 'accepted', 'httpStatus': 200, 'apnsID': identifier}
+                return dict(receipt, status='accepted', httpStatus=200)
             reason = json.loads(raw).get('reason')
             # Only documented-shape machine codes; never reflect arbitrary errors.
             if not isinstance(reason, str) or not re.fullmatch('[A-Za-z]{1,64}', reason):
                 reason = 'APNsRejected'
-            return {'status': 'rejected', 'httpStatus': int(code), 'reason': reason,
-                    'apnsID': identifier}
+            return dict(receipt, status='rejected', httpStatus=int(code), reason=reason)
         except Exception:
             return {'status': 'unknown', 'apnsID': identifier}
 

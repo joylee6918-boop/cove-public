@@ -143,6 +143,16 @@ class AppEventTests(unittest.TestCase):
         self.add('o', 0); self.add('c', 1, 'close')
         self.assertEqual(self.summary('2026-09-23')['apps'], [])
 
+    def test_rolling_retention_only_strictly_older_than_seven_days(self):
+        self.add('older', 0)
+        self.add('boundary', 1)
+        self.time += timedelta(days=7)
+        self.assertEqual(self.summary()['eventCount'], 1)
+        self.assertEqual([r[0] for r in self.events.db.execute('SELECT id FROM events')], ['boundary'])
+        self.time += timedelta(seconds=1)
+        self.events.ingest({'id': 'fresh', 'app': 'Cove', 'action': 'open', 'timestamp': iso(self.time)})
+        self.assertEqual([r[0] for r in self.events.db.execute('SELECT id FROM events')], ['fresh'])
+
     def test_bounded_store_does_not_delete_records(self):
         self.add('o', 0)
         with patch('app_events.MAX_EVENTS', 1), self.assertRaises(APIError) as caught:

@@ -116,6 +116,26 @@ final class CoveChatPresentationTests: XCTestCase {
 
 @MainActor
 final class CoveNativeChatInputRegressionTests: XCTestCase {
+    func testMarkedPinyinPublishesOnlyTheCommittedDraft() {
+        var value = "", writes: [String] = []
+        let binding = Binding(get: { value }, set: { value = $0; writes.append($0) })
+        let coordinator = CoveChatTextInput.Coordinator(text: binding, onFocusChange: { _ in }, onCompositionChange: { _ in })
+        let view = PlaceholderTextView(frame: CGRect(x: 0, y: 0, width: 250, height: 40), textContainer: nil)
+        view.delegate = coordinator; coordinator.textView = view
+        for partial in ["n", "ni", "nih", "niha", "nihao"] {
+            view.setMarkedText(partial, selectedRange: NSRange(location: partial.utf16.count, length: 0))
+            XCTAssertNotNil(view.markedTextRange)
+            coordinator.textViewDidChange(view)
+        }
+        XCTAssertTrue(writes.isEmpty)
+        view.insertText("你好")
+        coordinator.textViewDidChange(view)
+        XCTAssertEqual(writes, ["你好"])
+        view.setMarkedText("ma", selectedRange: NSRange(location: 2, length: 0))
+        coordinator.commitMarkedText() // send reads the final draft synchronously
+        XCTAssertEqual(writes, ["你好", "你好ma"])
+    }
+
     func testStickerInputViewKeepsNonzeroHeightAcrossModeChanges() throws {
         let coordinator = CoveChatTextInput.Coordinator(
             text: .constant("fixture"),

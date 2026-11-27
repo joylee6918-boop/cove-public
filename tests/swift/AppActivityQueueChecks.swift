@@ -107,6 +107,26 @@ struct QueueTests {
         _ = try small.enqueue(app: .rednote, action: .open)
         rejects { _ = try small.enqueue(app: .rednote, action: .close) }
         check(try small.snapshot().events.count == 1, "full queue never drops older data")
+        // Full -> expire only beyond 7 days -> admit, preserving strict acknowledgements.
+        let start = Date(); let ttlRoot = root.appendingPathComponent("ttl")
+        let ttl = AppActivityQueue(directory: ttlRoot, capacity: 2)
+        try ttl.configure(cove); try ttl.configure(ccc); try ttl.setEnabled(true)
+        let expired = try ttl.enqueue(app: .safari, action: .close, at: start.addingTimeInterval(-604801))!
+        let keep = try ttl.enqueue(app: .ccc, action: .open, at: start.addingTimeInterval(-604790))!
+        let beforeTTL = try ttl.snapshot()
+        try ttl.apply(.blockDestination(ActivityUploadOutcome.legacyMismatch), identity: identity(beforeTTL, .cove, expired.id))
+        try ttl.apply(.blockDestination("invalid token"), identity: identity(beforeTTL, .ccc, keep.id))
+        let fresh = try ttl.enqueue(app: .cove, action: .open, at: start)!
+        let maintained = try ttl.prepareForSync(at: start)
+        check(maintained.expiredCount == 1 && maintained.events.map(\.id) == [keep.id,fresh.id], "only expired removed at capacity")
+        check(maintained.destinations.first { $0.id == .ccc }?.blocked == "invalid token" && maintained.destinations.first { $0.id == .cove }?.blocked == nil, "only legacy mismatched ACK block is repaired")
+        let live = identity(maintained,.cove,keep.id)
+        let mismatch = ActivityUploadOutcome.classify(status: 200, data: badAck, expectedID: keep.id, transportFailed: false)
+        check(mismatch == .retryReceipt, "unverified 200 is recoverable, never success")
+        try ttl.apply(mismatch,identity: live,at: start)
+        check(try ttl.snapshot().destinations.first { $0.id == .cove }?.receiptRetryAt == start.addingTimeInterval(30), "receiver backoff")
+        try ttl.apply(.received,identity: live,at: start)
+        check(try ttl.snapshot().pending(.cove) == 1 && ttl.snapshot().pending(.ccc) == 2, "matched receipt retires only that delivery")
         try Data("broken".utf8).write(to: smallRoot.appendingPathComponent("journal.json"))
         rejects { _ = try small.enqueue(app: .cove, action: .open) }
         check(try String(contentsOf: smallRoot.appendingPathComponent("journal.json"), encoding: .utf8) == "broken", "corruption fails closed")

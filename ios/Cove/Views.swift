@@ -1,6 +1,7 @@
 import Combine
 import AVFoundation
 import SwiftUI
+import TouchSpace
 import PhotosUI
 import UniformTypeIdentifiers
 import Charts
@@ -92,8 +93,8 @@ private struct CoveChatHeader: View {
 
     var body: some View {
         PhotosPicker(selection: $choice, matching: .images) {
-            // Keep the avatar beside both text rows.
-            HStack(spacing: 8) {
+            // Move the avatar toward the name without moving the text column (11 + 4 = 7 + 8).
+            HStack(spacing: 4) {
                 Group {
                     if let image = UIImage(data: thumbnail) {
                         Image(uiImage: image).resizable().scaledToFill()
@@ -112,8 +113,10 @@ private struct CoveChatHeader: View {
                     }
                     .font(.caption2).foregroundStyle(Color(uiColor: .secondaryLabel))
                 }
+                // Reserve the text column even when the presence line gets shorter.
+                .frame(maxWidth: .infinity)
             }
-            .padding(.leading, 7).padding(.trailing, 12).padding(.vertical, 6)
+            .padding(.leading, 11).padding(.trailing, 12).padding(.vertical, 6)
             .frame(width: 144, height: capsuleHeight)
             .background {
                 if reduceTransparency || contrast == .increased { Capsule().fill(CoveStyle.card) }
@@ -813,6 +816,13 @@ private struct CoveAudioModePicker: View {
     }
 }
 
+/// Geometry is read by gestures/send actions, not rendered. Updating this
+/// reference must not invalidate the entire chat on each input-panel layout.
+@MainActor
+private final class CoveComposerGeometry {
+    var frame: CGRect = .zero
+}
+
 private struct CoveBoardShortcut: View {
     @ObservedObject var board: CoveImageBoardModel
     let open: () -> Void
@@ -834,7 +844,11 @@ private struct CoveBoardShortcut: View {
 /// outside the input invalidation domain.
 private struct CoveTextComposerControls: View {
     @ObservedObject var draftState: CoveComposerDraftState
-    @FocusState.Binding var focused: Bool
+    @Binding var focused: Bool
+    let inputHandle: CoveChatTextInput.Handle
+    let touches: TouchSpace
+    @State private var touchPending = false
+    @State private var composing = false
     let showingStickers: Bool
     let reduceMotion: Bool
     let voiceSending: Bool
@@ -848,26 +862,20 @@ private struct CoveTextComposerControls: View {
     let frameChanged: (CGRect) -> Void
 
     private var hasText: Bool {
-        !draftState.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        touchPending || composing || !draftState.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
+        let revision = draftState.editRevision
         HStack(alignment: .bottom, spacing: 6) {
+            TouchEntryButton(space: touches).frame(minWidth: 28, minHeight: 44)
             HStack(alignment: .bottom, spacing: 0) {
-                TextField("", text: $draftState.text, axis: .vertical)
-                    .lineLimit(1...6).font(.body).focused($focused)
-                    .padding(.vertical, 10)
-                    .overlay(alignment: .leading) {
-                        if draftState.text.isEmpty {
-                            Text(verbatim: CoveChatTextInput.composerPlaceholder)
-                                .font(.footnote).lineLimit(2).minimumScaleFactor(0.85)
-                                .foregroundStyle(Color(uiColor: .placeholderText))
-                                .allowsHitTesting(false).accessibilityHidden(true)
-                        }
-                    }
-                    .padding(.leading, 12).padding(.trailing, 2)
-                    .accessibilityLabel("消息输入").accessibilityIdentifier("chat.input")
-                    .accessibilityHint(draftState.text.isEmpty ? CoveChatTextInput.composerPlaceholder : "")
+                CoveChatTextInput(text: Binding(get: { draftState.text }, set: { value in
+                    guard revision == draftState.editRevision, draftState.text != value else { return }
+                    draftState.text = value
+                }), focused: focused, editRevision: revision, handle: inputHandle,
+                   onFocusChange: { focused = $0 }, onCompositionChange: { composing = $0 })
+                    .padding(.vertical, 10).padding(.leading, 12).padding(.trailing, 2)
                     .disabled(hasVoiceDraft)
                 CoveInputModeButton(stickerMode: showingStickers, reduceMotion: reduceMotion, action: openStickers)
                     .frame(width: 44, height: 44).disabled(hasVoiceDraft)
@@ -880,18 +888,22 @@ private struct CoveTextComposerControls: View {
 
             // Keep the editor width stable when the draft becomes empty/nonempty;
             // inserting a button here reflows the text and the history viewport.
-            CoveComposerNativeButton(isBusy: false, disabled: !hasText || !canSend, reduceMotion: reduceMotion, action: send)
+            CoveComposerNativeButton(isBusy: false, disabled: !hasText || !canSend, reduceMotion: reduceMotion) {
+                inputHandle.commit()
+                send()
+            }
                 .frame(width: 44, height: 44)
                 .opacity(hasText ? 1 : 0)
                 .disabled(!hasText || !canSend)
                 .allowsHitTesting(hasText && canSend)
                 .accessibilityHidden(!hasText)
                 .overlay {
-                    if draftState.text.isEmpty && !focused && !hasVoiceDraft && !showingStickers {
+                    if !touchPending && draftState.text.isEmpty && !focused && !hasVoiceDraft && !showingStickers {
                         CoveBoardShortcut(board: board, open: openBoard)
                     }
                 }
         }
+        .onReceive(touches.pendingChanges) { touchPending = $0 }
     }
 }
 
@@ -901,7 +913,8 @@ private struct ChatView: View {
     @State private var sendFeedback = 0
     @EnvironmentObject private var store: CoveStore
     @Environment(\.colorScheme) private var colorScheme
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
+    @State private var inputHandle = CoveChatTextInput.Handle()
     @State private var nearBottom = true
     @State private var farFromBottom = false
     @StateObject private var attachmentComposer = CoveAttachmentComposer()
@@ -937,7 +950,7 @@ private struct ChatView: View {
     @State private var tailScrollTask: Task<Void, Never>?
     @State private var renderWindow = CoveChatRenderWindow()
     @State private var historyNavigationInProgress = false
-    @State private var composerFrame: CGRect = .zero
+    @State private var composerGeometry = CoveComposerGeometry()
     @State private var outgoingArrival: CoveOutgoingArrival?
     @State private var returnToKeyboardAfterStickers = false
     private var changeKey: String {
@@ -947,7 +960,17 @@ private struct ChatView: View {
 
     var body: some View {
         chatHistory
+        .touchSpace(store.touches)
+        .onChange(of: store.touchScope) { store.touches.leaveContext() }
+        .onChange(of: store.isReplying) { _, busy in if !busy { store.touches.replyFinished() } }
+        .onChange(of: changeKey) {
+            if let message = store.messages.last, message.role == "assistant" {
+                if message.status == "streaming" { store.touches.replyDelta("") }
+                else { store.touches.replyFinished(message.text) }
+            }
+        }
         .onDisappear {
+            store.touches.leaveContext()
             tailScrollTask?.cancel(); voiceRecorder.cancel()
             // CCC only reclaims an expanded history window while off screen.
             renderWindow = CoveChatRenderWindow()
@@ -1150,7 +1173,9 @@ private struct ChatView: View {
             .simultaneousGesture(SpatialTapGesture(coordinateSpace: .global).onEnded { value in
                 // A native UITextView does not consume SwiftUI's ancestor tap
                 // the way TextField does. Only history taps may dismiss input.
-                guard composerFrame.minY > 0, value.location.y < composerFrame.minY else { return }
+                let frame = composerGeometry.frame
+                guard frame.minY > 0, value.location.y < frame.minY else { return }
+                guard !CoveMessageSelectionTextView.hasSelection(at: value.location) else { return }
                 composerFocused = false
             })
             .onScrollPhaseChange { previous, phase, context in
@@ -1284,11 +1309,9 @@ private struct ChatView: View {
                   alignLatest(proxy)
               }
           }
-          .onChange(of: composerFrame.minY) { previous, current in
-              guard previous > 0, current > 0, previous != current,
-                    nearBottom, !historyInteracting else { return }
-              alignLatest(proxy)
-          }
+          // The rounded history viewport-height observer above already handles
+          // keyboard/editor growth. Do not also scroll from global input geometry:
+          // that publishes another chat-wide update during the same layout pass.
         }
     }
 
@@ -1514,6 +1537,7 @@ private struct ChatView: View {
             HStack(alignment: .bottom, spacing: 6) {
                 Menu {
                     Button {
+                        inputHandle.commit()
                         composerFocused = false
                         attachmentComposer.reset(conversationID: store.activeConversationID, caption: store.draft)
                         selectedSystemPhotos = []
@@ -1533,6 +1557,7 @@ private struct ChatView: View {
                         Label("照片", systemImage: "photo")
                     }.accessibilityIdentifier("chat.attachments.photos")
                     Button {
+                        inputHandle.commit()
                         composerFocused = false
                         attachmentComposer.reset(conversationID: store.activeConversationID, caption: store.draft)
                         attachmentComposer.category = "files"
@@ -1575,6 +1600,8 @@ private struct ChatView: View {
                     CoveTextComposerControls(
                         draftState: store.composerDraft,
                         focused: $composerFocused,
+                        inputHandle: inputHandle,
+                        touches: store.touches,
                         showingStickers: showingStickers,
                         reduceMotion: reduceMotion,
                         voiceSending: voiceSending,
@@ -1600,10 +1627,10 @@ private struct ChatView: View {
                             store.send()
                             if store.messages.count > previousCount, let message = store.messages.last, message.role == "user" {
                                 sendFeedback += 1
-                                outgoingArrival = .init(id: message.id, origin: composerFrame)
+                                outgoingArrival = .init(id: message.id, origin: composerGeometry.frame)
                             }
                         },
-                        frameChanged: { composerFrame = $0 }
+                        frameChanged: { composerGeometry.frame = $0 }
                     )
                     .sensoryFeedback(.impact(weight: .light, intensity: 0.35), trigger: sendFeedback) { _, _ in sendHaptics }
                 }
@@ -1674,7 +1701,10 @@ private struct ChatHistoryRows: View, Equatable {
     }
 
     var body: some View {
-        let byID = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let neededQuotes = Set(messages[visibleRange].compactMap { $0.role == "user" ? $0.replyTo : nil })
+        let byID: [String: ChatMessage] = neededQuotes.isEmpty ? [:] : Dictionary(
+            messages.lazy.filter { neededQuotes.contains($0.id) }.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
         // Match CCC: real heights for a small eager window, not an estimated
         // height for the entire variable-height Markdown conversation.
         VStack(alignment: .leading, spacing: 4) {
@@ -1759,97 +1789,27 @@ private struct CoveBubbleWidth: Layout {
     }
 }
 
-private struct CoveBubbleBackground: View {
-    let outgoing: Bool
-    let firstInGroup: Bool
-    let lastInGroup: Bool
-    let fill: Color
+/// One closed contour for fill and hairline. No per-row masks, blend layers or offset copies.
+private struct CoveBubbleShape: Shape {
+    let outgoing: Bool, firstInGroup: Bool, lastInGroup: Bool
 
-    var body: some View {
-        fill.mask {
-            Canvas { context, size in
-                context.clip(to: Path(CGRect(origin: .zero, size: size)))
-                // Geometry follows TelegramPresentationData's
-                // ChatMessageBubbleImages.messageBubbleImage: a 33pt source
-                // corner, a 6pt extension, and the lower ellipse minus the
-                // upper ellipse. Only the group-ending message has a tail.
-                // Neighbor corners use the theme's 16pt / 8pt radii.
-                if !outgoing {
-                    context.translateBy(x: size.width, y: 0)
-                    context.scaleBy(x: -1, y: 1)
-                }
-                let radius = min(CGFloat(16), size.height / 2)
-                let joined = min(CGFloat(8), size.height / 2)
-                let tail: CGFloat = lastInGroup ? 6 : 0
-                let bodyRect = CGRect(x: 0, y: 0, width: max(0, size.width - tail), height: size.height)
-                let body = UnevenRoundedRectangle(
-                    topLeadingRadius: radius,
-                    bottomLeadingRadius: radius,
-                    bottomTrailingRadius: lastInGroup ? radius : joined,
-                    topTrailingRadius: firstInGroup ? radius : joined,
-                    style: .circular
-                ).path(in: bodyRect)
-                context.drawLayer { layer in
-                    layer.fill(body, with: .color(.white))
-                    guard lastInGroup else { return }
-                    let origin = CGPoint(x: bodyRect.maxX - 33, y: size.height - 33)
-                    let lower = CGRect(x: origin.x + 24, y: origin.y + 16, width: 27, height: 17)
-                    var tailPath = Path()
-                    tailPath.move(to: CGPoint(x: lower.minX, y: lower.midY))
-                    tailPath.addQuadCurve(to: CGPoint(x: lower.midX, y: lower.maxY),
-                                          control: CGPoint(x: lower.minX, y: lower.maxY))
-                    tailPath.addQuadCurve(to: CGPoint(x: lower.maxX, y: lower.midY),
-                                          control: CGPoint(x: lower.maxX, y: lower.maxY))
-                    tailPath.closeSubpath()
-                    layer.fill(tailPath, with: .color(.white))
-                    // Telegram fills this bridge before subtracting the upper
-                    // ellipse; without it the rounded body exposes a notch at
-                    // the tail's root instead of one continuous contour.
-                    layer.fill(Path(CGRect(x: origin.x + 16.5, y: origin.y + 16,
-                                           width: 16.5, height: 9)), with: .color(.white))
-                    layer.blendMode = .destinationOut
-                    layer.fill(Path(ellipseIn: CGRect(x: origin.x + 33, y: origin.y + 14,
-                                                     width: 23, height: 21)), with: .color(.white))
-                }
-            }
-        }.allowsHitTesting(false)
-    }
-}
-
-private struct CoveOutlinedBubbleBackground: View {
-    let outgoing: Bool
-    let firstInGroup: Bool
-    let lastInGroup: Bool
-    let fill: Color
-    let outline: Color
-
-    // CCC uses a 0.5pt centered hairline: only half of it sits outside the
-    // opaque bubble. This outline is built outside the existing mask, so use
-    // 0.25pt here to keep the same restrained visible weight.
-    private let width: CGFloat = 0.25
-
-    var body: some View {
-        let diagonal = width / sqrt(2)
-        let offsets = [
-            CGSize(width: -width, height: 0), CGSize(width: width, height: 0),
-            CGSize(width: 0, height: -width), CGSize(width: 0, height: width),
-            CGSize(width: -diagonal, height: -diagonal), CGSize(width: diagonal, height: -diagonal),
-            CGSize(width: -diagonal, height: diagonal), CGSize(width: diagonal, height: diagonal)
-        ]
-        ZStack {
-            ZStack {
-                ForEach(Array(offsets.enumerated()), id: \.offset) { _, offset in
-                    CoveBubbleBackground(outgoing: outgoing, firstInGroup: firstInGroup,
-                                         lastInGroup: lastInGroup, fill: outline)
-                        .offset(x: offset.width, y: offset.height)
-                }
-            }
-            .compositingGroup()
-            .opacity(0.35)
-            CoveBubbleBackground(outgoing: outgoing, firstInGroup: firstInGroup,
-                                 lastInGroup: lastInGroup, fill: fill)
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width, h = rect.height
+        let tail = lastInGroup ? min(6, w / 4) : 0, right = w - tail
+        let r = min(16, h / 2, right / 2), j = min(8, r), top = firstInGroup ? r : j
+        var p = Path()
+        p.move(to: CGPoint(x:r,y:0)); p.addLine(to: CGPoint(x:right-top,y:0))
+        p.addQuadCurve(to: CGPoint(x:right,y:top), control: CGPoint(x:right,y:0))
+        if lastInGroup {
+            p.addLine(to: CGPoint(x:right,y:h-r)); p.addQuadCurve(to: CGPoint(x:w,y:h), control: CGPoint(x:right,y:h-2))
+            p.addQuadCurve(to: CGPoint(x:right-r/2,y:h-r/4), control: CGPoint(x:right,y:h))
+            p.addQuadCurve(to: CGPoint(x:right-r,y:h), control: CGPoint(x:right-r*0.8,y:h))
+        } else {
+            p.addLine(to: CGPoint(x:right,y:h-j)); p.addQuadCurve(to: CGPoint(x:right-j,y:h), control: CGPoint(x:right,y:h))
         }
-        .allowsHitTesting(false)
+        p.addLine(to: CGPoint(x:r,y:h)); p.addQuadCurve(to: CGPoint(x:0,y:h-r), control: CGPoint(x:0,y:h))
+        p.addLine(to: CGPoint(x:0,y:r)); p.addQuadCurve(to: CGPoint(x:r,y:0), control: .zero); p.closeSubpath()
+        return p.applying(CGAffineTransform(a:outgoing ? 1 : -1,b:0,c:0,d:1,tx:outgoing ? rect.minX : rect.maxX,ty:rect.minY))
     }
 }
 
@@ -1916,6 +1876,8 @@ private struct ChatBubble: View {
     let store: CoveStore
     let messageHighlight: CoveMessageHighlight?
     @State private var savingSticker: ChatAttachment?
+    @State private var wholeSelection: CoveWholeSelection?
+    @State private var sharingFullText = false
     @Environment(\.colorScheme) private var colorScheme
     let message: ChatMessage
     let quote: ChatMessage?
@@ -1935,6 +1897,54 @@ private struct ChatBubble: View {
     private var saveableImages: [ChatAttachment] {
         (message.attachments ?? []).filter { ["image/png", "image/jpeg", "image/gif", "image/webp"].contains($0.mime.lowercased()) }
     }
+    private var usesNativeSelection: Bool {
+        if wholeSelection != nil { return true }
+        guard !message.text.isEmpty else { return false }
+        if !searchQuery.isEmpty { return true }
+        if own && SharedLocation.parse(message.text) != nil { return false }
+        return MarkdownPlainText.isPlain(message.text) || CoveNativeMessageDocument.cached(message.text).supported ||
+            CovePreparedMarkdown.cached(message.text).hasNativeText
+    }
+    private func copyMessage() {
+        guard !message.text.isEmpty else { return }
+        UIPasteboard.general.string = message.text
+        UIAccessibility.post(notification: .announcement, argument: "已复制全文")
+    }
+    private var selectionActions: [CoveMessageSelectionAction] {
+        [
+            .init(title: "复制全文", symbol: "doc.on.doc", perform: copyMessage),
+            .init(title: "跨段选择文字", symbol: "text.cursor", secondary: true, perform: { beginSelection(all: false) }),
+            .init(title: "分享全文", symbol: "square.and.arrow.up", secondary: true, perform: { sharingFullText = true })
+        ] + otherMessageActions
+    }
+
+    private var otherMessageActions: [CoveMessageSelectionAction] {
+        var actions: [CoveMessageSelectionAction] = [
+            .init(title: "引用回复", symbol: "arrowshape.turn.up.left", perform: { onReply(message.id) }),
+            .init(title: message.isLiked == true ? "取消点赞" : "点赞", symbol: "hand.thumbsup", enabled: !isReacting, secondary: true,
+                  perform: { onLike(message, message.isLiked != true) })
+        ]
+        for attachment in saveableImages {
+            actions.append(.init(title: saveableImages.count == 1 ? "收藏为表情包" : "收藏：\(attachment.filename)",
+                                 symbol: "face.smiling", secondary: true, perform: { savingSticker = attachment }))
+        }
+        if own && message.status == "failed" {
+            actions.append(.init(title: "重试", symbol: "arrow.clockwise", secondary: true, perform: { onRetry(message) }))
+        }
+        return actions
+    }
+    private func beginSelection(all: Bool) {
+        let text = message.text
+        let document = !searchQuery.isEmpty || MarkdownPlainText.isPlain(text) ? nil : CoveNativeMessageDocument.cached(text)
+        wholeSelection = CoveWholeSelection(source: document.flatMap { $0.supported ? $0.string : nil } ?? text, all: all)
+    }
+
+    @ViewBuilder private var messageActionsMenu: some View {
+        Button("复制全文", systemImage: "doc.on.doc", action: copyMessage)
+        Button("选择文字", systemImage: "text.cursor") { beginSelection(all: false) }
+        ShareLink(item: message.text) { Label("分享", systemImage: "square.and.arrow.up") }
+    }
+
     var body: some View {
         HStack(alignment: .bottom, spacing: 0) {
             if own { Spacer(minLength: 44) }
@@ -1968,13 +1978,25 @@ private struct ChatBubble: View {
                         } else if let path = message.attachmentURL {
                             CoveAttachmentView(attachment: ChatAttachment(id: message.id + "-legacy", filename: "图片.jpg", mime: "image/jpeg", size: 0, url: path))
                         }
-                        if !message.text.isEmpty {
-                            MarkdownMessageView(text: message.text, id: message.id, searchQuery: searchQuery, allowsLocationCard: message.role == "user",
+                        if let wholeSelection {
+                            CoveWholeMessageText(session: wholeSelection)
+                            HStack(spacing: 12) {
+                                Button("全选") { wholeSelection.selectAll() }
+                                Button("复制选区") { if wholeSelection.copySelection() { self.wholeSelection = nil } }
+                                Button("完成") { self.wholeSelection = nil }
+                            }.font(.caption.weight(.medium)).buttonStyle(.borderless)
+                        } else if !message.text.isEmpty {
+                            let parts = own ? TouchPacket.split(message.text) : (touch: nil, strokes: 0, rest: message.text)
+                            if let summary = parts.touch { TouchChip(summary: summary, strokes: parts.strokes) }
+                            if !parts.rest.isEmpty {
+                            MarkdownMessageView(text: parts.rest, id: message.id, searchQuery: searchQuery, allowsLocationCard: message.role == "user",
                                                 widgetContext: message.role == "assistant" && message.status == "complete"
                                                     ? CoveWidgetMarkdownIndex.digest(store.serverURL + ":" + message.conversationID + ":" + message.id) : nil,
                                                 onWidgetSend: { text, key in try store.sendWidget(text, source: message, widgetKey: key) })
+                                .environment(\.coveMessageSelectionActions, selectionActions)
                                 .foregroundStyle(CoveStyle.text).tint(CoveStyle.teal)
                                 .accessibilityIdentifier("chat.message.\(message.id)")
+                            }
                         } else if message.status == "streaming" {
                             Text("正在回复…").font(.subheadline).foregroundStyle(CoveStyle.secondaryText)
                         }
@@ -1992,15 +2014,25 @@ private struct ChatBubble: View {
                     .padding(.vertical, 7)
                     .background {
                         if !stickerOnly {
-                            if !own && colorScheme == .light {
-                                CoveOutlinedBubbleBackground(outgoing: false, firstInGroup: showName,
-                                                             lastInGroup: isLastInGroup,
-                                                             fill: CoveStyle.incoming,
-                                                             outline: CoveStyle.accent)
-                            } else {
-                                CoveBubbleBackground(outgoing: own, firstInGroup: showName,
-                                                     lastInGroup: isLastInGroup,
-                                                     fill: own ? CoveStyle.outgoing(colorScheme == .dark) : CoveStyle.incoming)
+                            let shape = CoveBubbleShape(outgoing: own, firstInGroup: showName, lastInGroup: isLastInGroup)
+                            shape.fill(own ? CoveStyle.outgoing(colorScheme == .dark) : CoveStyle.incoming)
+                                .overlay { if !own && colorScheme == .light { shape.stroke(CoveStyle.accent.opacity(0.35), lineWidth: 0.5) } }
+                                .allowsHitTesting(false)
+                            if usesNativeSelection && wholeSelection == nil {
+                                Rectangle().fill(.clear).contentShape(Rectangle())
+                                    .contextMenu {
+                                        Button("复制", systemImage: "doc.on.doc", action: copyMessage)
+                                        Button("选择文字", systemImage: "text.cursor") { beginSelection(all: true) }
+                                        Button("回复", systemImage: "arrowshape.turn.up.left") { onReply(message.id) }
+                                        Menu("更多", systemImage: "ellipsis") {
+                                            ForEach(Array(otherMessageActions.dropFirst().enumerated()), id: \.offset) { _, item in
+                                                Button(item.title, systemImage: item.symbol, action: item.perform)
+                                                    .disabled(!item.enabled)
+                                            }
+                                            ShareLink(item: message.text) { Label("分享全文", systemImage: "square.and.arrow.up") }
+                                        }
+                                    }
+                                    .accessibilityHidden(true)
                             }
                         }
                     }
@@ -2013,9 +2045,9 @@ private struct ChatBubble: View {
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("chat.bubble.\(message.id)")
                     .contentShape(Rectangle())
-                    .contextMenu {
+                    .coveMessageContextMenu(enabled: !usesNativeSelection) {
                         if !message.text.isEmpty {
-                            Button("复制", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.text }
+                            messageActionsMenu
                         }
                         ForEach(saveableImages) { attachment in
                             Button(saveableImages.count == 1 ? "收藏为表情包" : "收藏：\(attachment.filename)", systemImage: "face.smiling") {
@@ -2031,6 +2063,9 @@ private struct ChatBubble: View {
                     }
                     .modifier(CoveSwipeReply(own: own, enabled: MarkdownPlainText.isPlain(message.text) && message.attachments?.isEmpty != false && message.attachmentURL == nil,
                                              reply: { onReply(message.id) }))
+                    .accessibilityActions {
+                        if !message.text.isEmpty { Button("复制全文", action: copyMessage) }
+                    }
                     .accessibilityAction(named: "引用回复") { onReply(message.id) }
                 }
                 if isSearchTarget {
@@ -2071,6 +2106,7 @@ private struct ChatBubble: View {
             if !own { Spacer(minLength: 44) }
         }.padding(.top, showName ? 5 : 0)
         .sheet(item: $savingSticker) { attachment in CoveSaveStickerSheet(attachment: attachment) }
+        .sheet(isPresented: $sharingFullText) { CoveShareSheet(items: [message.text]) }
     }
 }
 
@@ -2208,6 +2244,18 @@ private struct SettingsView: View {
     @State private var confirmHandoff = false
     @AppStorage("cove.sendHaptics") private var sendHaptics = true
     @EnvironmentObject private var store: CoveStore
+    private var installedVersion: String {
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        switch (version, build) {
+        case let (version?, build?): return "\(version)（\(build)）"
+        case let (version?, nil): return version
+        case let (nil, build?): return "构建 \(build)"
+        default: return "未知"
+        }
+    }
+
     var body: some View {
         Form {
             Section {
@@ -2274,6 +2322,7 @@ private struct SettingsView: View {
                 }
                 Button { Task { await store.refresh() } } label: { Label("刷新订阅信息", systemImage: "arrow.clockwise") }.disabled(!store.isConnected || store.previewMode)
             } header: { Text("订阅用量") }
+            CoveResetCardsSection()
             Section {
                 if let context = store.sessionContext, context.conversationID == store.activeConversationID,
                    let tokens = context.usedTokens {
@@ -2362,18 +2411,213 @@ private struct SettingsView: View {
                 LabeledContent("版本", value: "0.1.0 · 公开源码更新 2026-11-04")
                 if !store.previewMode { Button("查看示例预览") { store.enablePreview() } }
             } header: { Text("数据与关于") } footer: { Text("示例预览使用明确标注的样例，不会发送消息或上传健康数据。") }
+            Section("关于 Cove") {
+                LabeledContent("当前版本", value: installedVersion)
+                    .accessibilityIdentifier("settings.appVersion")
+            }
         }
         .scrollContentBackground(.hidden)
         .background(CoveStyle.background)
         .listRowBackground(CoveStyle.card)
         .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
-        .task { await store.refreshSessionContext() }
+        .task { await store.refreshResetCards(); await store.refreshSessionContext() }
         .confirmationDialog("保存交接并接续到新窗口？", isPresented: $confirmHandoff, titleVisibility: .visible) {
             Button("保存并换窗") { Task { await store.beginSessionHandoff() } }
         } message: {
             Text(store.sessionHandoff?.status == "failed"
                  ? "会重新整理交接并接续最近 20 轮，确认完成才切换。待记清单保留，结果不确定的 OB 写入不会自动重发；旧窗和草稿保留。"
                  : "会保存本窗交接与未完事项，再接续最近 20 轮，消耗正常模型额度。值得长期保留的内容进入待记清单继续写入 OB，不再强制写 Pulse。接续成功后才切换；不会删除聊天或重新授予健康权限。")
+        }
+    }
+}
+
+private struct CoveResetCardsSection: View {
+    @EnvironmentObject private var store: CoveStore
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var showHistory = false
+    @State private var confirmUse = false
+    @State private var retry = false
+    @State private var selectedCredit: CoveResetCredit?
+    @State private var confirmationContext: String?
+
+    private var availableDetails: [CoveResetCredit] {
+        store.usage?.resetCredits?.credits?.filter { $0.status == "available" } ?? []
+    }
+
+    private var availableTabTitle: String {
+        guard let count = store.usage?.resetCredits?.availableCount, count >= 0 else { return "可用 —" }
+        return "可用 \(count)"
+    }
+
+    var body: some View {
+        Section {
+            if store.previewMode {
+                Text("示例预览不会读取或使用真实重置卡。")
+                    .font(.footnote).foregroundStyle(CoveStyle.secondaryText)
+            } else {
+                Picker("重置卡记录", selection: $showHistory) {
+                    Text(availableTabTitle).tag(false)
+                    Text("历史记录").tag(true)
+                }.pickerStyle(.segmented)
+                    .accessibilityIdentifier("usage.resetTabs")
+                if showHistory {
+                    if let history = store.resetHistory {
+                        if history.isEmpty {
+                            Text("还没有从 Cove 发起的使用记录。")
+                                .font(.footnote).foregroundStyle(CoveStyle.secondaryText)
+                        } else {
+                            ForEach(history, id: \.idempotencyKey) { operation in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(operation.statusText).font(.subheadline)
+                                    if let creditID = operation.creditID {
+                                        Text("卡片尾号 \(String(creditID.suffix(8)))")
+                                            .font(.caption).foregroundStyle(CoveStyle.secondaryText)
+                                    }
+                                    SnapshotTime(date: operation.updatedAt)
+                                }.padding(.vertical, 4)
+                            }
+                        }
+                    } else {
+                        Text("历史记录尚未读取。")
+                            .font(.footnote).foregroundStyle(CoveStyle.secondaryText)
+                    }
+                    Text("仅显示从 Cove 发起的最近 50 条记录。")
+                        .font(.caption).foregroundStyle(CoveStyle.secondaryText)
+                } else {
+                    ForEach(availableDetails) { credit in
+                        creditRow(credit).padding(.vertical, 4)
+                    }
+                    if store.usage?.resetCredits?.availableCount == 0 {
+                        Text("暂无可用重置卡。")
+                            .font(.footnote).foregroundStyle(CoveStyle.secondaryText)
+                    } else if availableDetails.isEmpty {
+                        Text(store.usage?.resetCredits == nil
+                             ? "可用重置卡数量未知，请连接后刷新。"
+                             : "账号暂未返回单张卡片详情，读取后才可选择使用。")
+                            .font(.footnote).foregroundStyle(CoveStyle.secondaryText)
+                    }
+                    if let count = store.usage?.resetCredits?.availableCount,
+                       !availableDetails.isEmpty, availableDetails.count < count {
+                        Text("账号仅返回部分卡片详情；可用总数以标签显示为准。")
+                            .font(.caption).foregroundStyle(CoveStyle.secondaryText)
+                    }
+                }
+                if store.usage?.resetSupported == false {
+                    Text("当前运行时尚不支持使用重置卡。")
+                        .font(.footnote).foregroundStyle(CoveStyle.secondaryText)
+                }
+                if let operation = store.resetOperation, !operation.isResolved {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("待确认的使用请求").font(.caption).foregroundStyle(CoveStyle.secondaryText)
+                        Text(operation.statusText).font(.subheadline)
+                            .accessibilityIdentifier("usage.resetOutcome")
+                        SnapshotTime(date: operation.updatedAt)
+                        Text("先刷新确认结果。仍未确认时，只会重试同一张卡的同一个请求。")
+                            .font(.footnote).foregroundStyle(CoveStyle.secondaryText)
+                    }
+                    if !store.isUsingResetCard {
+                        Button {
+                            retry = true; selectedCredit = nil
+                            confirmationContext = store.resetConfirmationContext; confirmUse = true
+                        } label: {
+                            Label("重试上次使用请求", systemImage: "arrow.clockwise")
+                                .frame(minHeight: 44)
+                        }.buttonStyle(.borderless).disabled(!store.canRetryResetCard)
+                            .accessibilityIdentifier("usage.resetRetry")
+                    }
+                } else if let operation = store.resetOperation, !showHistory {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("上次使用结果").font(.caption).foregroundStyle(CoveStyle.secondaryText)
+                        Text(operation.statusText).font(.subheadline)
+                            .accessibilityIdentifier("usage.resetOutcome")
+                        SnapshotTime(date: operation.updatedAt)
+                    }
+                }
+                if let error = store.resetCardError {
+                    Text(error).font(.footnote).foregroundStyle(.red)
+                        .accessibilityIdentifier("usage.resetError")
+                }
+                if store.isUsingResetCard {
+                    HStack { ProgressView(); Text("正在确认重置结果…") }.frame(minHeight: 44)
+                }
+                Button { Task { await store.refreshResetCards() } } label: {
+                    HStack {
+                        if store.isRefreshingResetCards { ProgressView() }
+                        Label("刷新重置卡状态", systemImage: "arrow.clockwise")
+                    }.frame(minHeight: 44)
+                }.buttonStyle(.borderless)
+                    .disabled(!store.isConnected || store.isRefreshingResetCards || store.isUsingResetCard)
+                    .accessibilityIdentifier("usage.resetRefresh")
+            }
+        } header: { Text("重置卡") } footer: {
+            Text("选择具体卡片并确认后才会使用。重置范围以账号服务为准；不会清除聊天或换窗。")
+        }
+        .confirmationDialog(retry ? "重试上次使用请求？" : "使用这张重置卡？",
+                            isPresented: $confirmUse, titleVisibility: .visible) {
+            Button(retry ? "确认重试同一请求" : "确认使用这张卡") {
+                let retryExisting = retry
+                let confirmedContext = confirmationContext
+                let selectedID = selectedCredit?.id
+                Task { await store.useResetCard(retry: retryExisting, creditID: selectedID, confirmationContext: confirmedContext) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            if retry {
+                Text("沿用上次请求编号和原卡片。如果上次已成功，返回原结果，不会重复扣卡。")
+            } else if let credit = selectedCredit {
+                Text("\(CoveUsagePresentation.resetTitle(credit))\n\(expiryText(credit))\n确认后仅使用这张卡；若已不可用，不会改用其他卡。")
+            }
+        }
+    }
+
+    private func expiryText(_ credit: CoveResetCredit) -> String {
+        guard let date = credit.expiresAt else { return "账号未提供到期时间" }
+        return "到期 \(date.formatted(date: .abbreviated, time: .shortened))"
+    }
+
+    private func creditDescription(_ credit: CoveResetCredit) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(CoveUsagePresentation.resetTitle(credit)).font(.headline)
+            Text(expiryText(credit)).font(.caption).foregroundStyle(CoveStyle.secondaryText)
+        }
+    }
+
+    private func useButton(_ credit: CoveResetCredit) -> some View {
+        Button {
+            retry = false; selectedCredit = credit
+            confirmationContext = store.resetConfirmationContext; confirmUse = true
+        } label: {
+            Text("使用重置额度")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(CoveStyle.teal)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(CoveStyle.teal.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                // The visible button stays compact; its clear hit area remains easy to tap.
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .disabled(!store.canUseResetCredit(credit.id))
+            .accessibilityLabel("使用\(CoveUsagePresentation.resetTitle(credit))，\(expiryText(credit))")
+            .accessibilityIdentifier("usage.resetUse.\(credit.id)")
+    }
+
+    @ViewBuilder private func creditRow(_ credit: CoveResetCredit) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 10) {
+                creditDescription(credit)
+                useButton(credit)
+            }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    creditDescription(credit)
+                    Spacer(minLength: 12)
+                    useButton(credit).fixedSize(horizontal: true, vertical: false)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    creditDescription(credit)
+                    useButton(credit)
+                }
+            }
         }
     }
 }
@@ -2399,6 +2643,11 @@ private struct EmptyCard: View {
 }
 
 private extension View {
+    @ViewBuilder func coveMessageContextMenu<MenuItems: View>(enabled: Bool, @ViewBuilder menuItems: () -> MenuItems) -> some View {
+        if enabled { contextMenu(menuItems: menuItems) }
+        else { self }
+    }
+
     func coveCard() -> some View {
         padding(16).background(CoveStyle.card, in: RoundedRectangle(cornerRadius: 14))
     }
@@ -2572,7 +2821,7 @@ private struct CoveReplyPan: UIGestureRecognizerRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             var view = touch.view
             while let current = view, current !== gestureRecognizer.view {
-                if current is UIControl { return false }
+                if current is UIControl || current is CoveMessageSelectionTextView { return false }
                 view = current.superview
             }
             return true

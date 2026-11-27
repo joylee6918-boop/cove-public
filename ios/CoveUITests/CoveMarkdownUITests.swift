@@ -20,7 +20,7 @@ final class CoveMarkdownUITests: XCTestCase {
         // Horizontal SwiftUI scroll views can be exported as an accessibility
         // container. Select its explicit ID and still test its visible bounds.
         let code = app.descendants(matching: .any).matching(identifier: "markdown.code.scroll").firstMatch
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         for _ in 0..<12 {
             if code.exists && code.isHittable && code.frame.maxY < input.frame.minY { break }
             if code.exists && code.frame.maxY >= input.frame.minY {

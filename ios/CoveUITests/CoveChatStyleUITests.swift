@@ -2,13 +2,46 @@ import XCTest
 
 @MainActor
 final class CoveChatStyleUITests: XCTestCase {
+    func testTouchSpaceOneStrokeWithDraft() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview", "--chat-send-qa", "-touch.live", "NO"]
+        app.launch()
+        let entry = app.buttons["touch.entry"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 12)); entry.tap()
+        XCTAssertTrue(app.buttons["手感参数"].waitForExistence(timeout: 5))
+        app.buttons["皮肤"].tap()
+        app.buttons["正面"].tap(); app.buttons["touch.zoom"].tap(); app.collectionViews.buttons["上半身"].firstMatch.tap()
+        let surface = app.descendants(matching: .any).matching(identifier: "touch.surface").firstMatch
+        XCTAssertTrue(surface.waitForExistence(timeout: 4))
+        let scale = min(surface.frame.width / 244, surface.frame.height / 276)
+        surface.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5))
+            .withOffset(.init(dx: -58*scale, dy: -19*scale)).press(forDuration: 0.4)
+        let preview = app.staticTexts["touch.preview"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 4)); XCTAssertTrue(preview.label.contains("右肩"), preview.label)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "upper-guide-with-preview"; screenshot.lifetime = .keepAlways; add(screenshot)
+        let place = app.buttons["带回聊天"]
+        XCTAssertTrue(place.waitForExistence(timeout: 4)); place.tap()
+        let input = app.textViews["chat.input"]
+        input.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).tap()
+        input.typeText("Local touch fixture")
+        app.buttons["chat.send"].tap()
+        let chip = app.buttons["touch.chip"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 6)); XCTAssertEqual(chip.label, "触摸 1 笔")
+        XCTAssertTrue(app.textViews.matching(NSPredicate(format: "value == %@", "Local touch fixture")).firstMatch.exists)
+        chip.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "右肩")).firstMatch.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["清掉这一批触摸"].exists)
+    }
+
     func testOutgoingBubbleSwipeRepliesAndPreservesDraft() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--preview", "--chat-send-qa"]
         app.launch()
 
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         let bubble = app.otherElements["chat.bubble.p4"]
         XCTAssertTrue(input.waitForExistence(timeout: 15))
         XCTAssertTrue(bubble.waitForExistence(timeout: 10))
@@ -51,7 +84,7 @@ final class CoveChatStyleUITests: XCTestCase {
         app.launchArguments = ["--preview", "--chat-send-qa"]
         app.launch()
 
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         let send = app.buttons["chat.send"]
         XCTAssertTrue(input.waitForExistence(timeout: 15))
         input.tap()
@@ -68,9 +101,11 @@ final class CoveChatStyleUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(send.frame.height, 44)
 
         input.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: twelveLines.count))
-        let collapsed = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "frame.size.height <= %f", collapsedHeight + 1), object: input)
-        XCTAssertEqual(XCTWaiter.wait(for: [collapsed], timeout: 3), .completed)
+        let collapsed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            input.frame.height <= collapsedHeight + 1
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [collapsed], timeout: 3), .completed,
+                       "Editor height \(input.frame.height) after deletion; initially \(collapsedHeight); value: \(input.value ?? "nil")")
     }
 
     func testLongHistoryRemainsVisibleAcrossLocalSends() {
@@ -79,7 +114,7 @@ final class CoveChatStyleUITests: XCTestCase {
         app.launchArguments = ["--preview", "--stress", "--chat-send-qa"]
         app.launch()
         XCTAssertTrue(app.staticTexts["示例预览 · 数据不会上传"].waitForExistence(timeout: 15))
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 15))
         input.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
@@ -93,7 +128,8 @@ final class CoveChatStyleUITests: XCTestCase {
                            "Continuous send must not add a second status row above the composer")
             XCTAssertTrue(input.isHittable, "Submitting must not replace the chat screen")
             XCTAssertTrue(app.keyboards.firstMatch.exists)
-            let reply = app.staticTexts["本地模拟回复：" + marker]
+            let reply = app.textViews.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND value == %@",
+                                                            "chat.message.reply-", "本地模拟回复：" + marker)).firstMatch
             XCTAssertTrue(reply.waitForExistence(timeout: 4))
             XCTAssertTrue(reply.isHittable, "Bottom anchoring must leave a rendered message in the viewport")
             XCTAssertFalse(app.buttons["chat.jumpLatest"].exists)
@@ -109,7 +145,7 @@ final class CoveChatStyleUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--preview", "--stress-markdown", "--chat-send-qa", "--chat-rich-reply-qa"]
         app.launch()
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         let history = app.scrollViews["chat.history"]
         XCTAssertTrue(input.waitForExistence(timeout: 15))
         input.tap()
@@ -167,7 +203,7 @@ final class CoveChatStyleUITests: XCTestCase {
         // Expanded window is 60 messages; records outside it remain stored but
         // do not instantiate native views. Appending must not reset it to 30.
         XCTAssertTrue(app.otherElements["chat.bubble.stress-540"].exists)
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         input.tap(); input.typeText("Keep expanded history")
         app.buttons["chat.send"].tap()
         let reply = app.staticTexts["本地模拟回复：Keep expanded history"]
@@ -190,7 +226,7 @@ final class CoveChatStyleUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--preview"]
         app.launch()
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 10))
         let stickerButton = app.buttons["chat.stickers"]
         XCTAssertTrue(stickerButton.isHittable)
@@ -258,7 +294,7 @@ final class CoveChatStyleUITests: XCTestCase {
         app.launchArguments = ["--preview"]
         app.launch()
 
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         let stickerButton = app.buttons["chat.stickers"]
         XCTAssertTrue(input.waitForExistence(timeout: 10))
         XCTAssertTrue(stickerButton.isHittable)
@@ -305,7 +341,7 @@ final class CoveChatStyleUITests: XCTestCase {
         app.launchArguments = ["--preview"]
         app.launch()
 
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 10))
         input.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
@@ -332,6 +368,18 @@ final class CoveChatStyleUITests: XCTestCase {
                           "Reopened keyboard must keep the latest message above the composer.")
     }
 
+    func testReadChatScrollWithoutSending() {
+        continueAfterFailure = false
+        let app = XCUIApplication(); app.launchArguments = ["--preview", "--stress-markdown"]
+        app.launch(); let history = app.scrollViews["chat.history"]
+        XCTAssertTrue(history.waitForExistence(timeout: 12))
+        let options = XCTMeasureOptions(); options.iterationCount = 3
+        measure(metrics: [XCTHitchMetric(application: app)], options: options) {
+            history.swipeDown(velocity: .fast); history.swipeUp(velocity: .fast)
+        }
+        history.swipeDown(); XCTAssertTrue(app.buttons["chat.jumpToLatest"].waitForExistence(timeout: 5))
+    }
+
     func testIndependentImageBoardAndCompactLauncher() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -351,7 +399,7 @@ final class CoveChatStyleUITests: XCTestCase {
         prompt.tap(); prompt.typeText("garden")
         XCTAssertFalse(app.buttons["生成"].isEnabled)
         close.tap()
-        let chat = app.textFields["chat.input"]
+        let chat = app.textViews["chat.input"]
         chat.tap(); chat.typeText("chat draft")
         XCTAssertFalse(brush.isHittable)
         app.buttons["chat.conversations"].tap(); app.buttons["chat.menu.imageBoard"].tap()
@@ -378,12 +426,23 @@ final class CoveChatStyleUITests: XCTestCase {
         close.tap(); XCTAssertTrue(close.waitForNonExistence(timeout: 4)); XCTAssertTrue(brush.isHittable)
     }
 
+    func testAtelierPauseReopenAndRetrieveOriginal() {
+        continueAfterFailure = false
+        let app = XCUIApplication(); app.launchArguments = ["--preview", "--board-result-qa"]; app.launch()
+        let brush = app.buttons["chat.imageBoard"], primary = app.buttons["board.primary"], pause = app.buttons["board.pause"]
+        XCTAssertTrue(brush.waitForExistence(timeout: 12)); brush.tap(); primary.tap()
+        XCTAssertTrue(pause.isHittable); pause.tap()
+        XCTAssertTrue(primary.label.contains("查询原任务")); XCTAssertFalse(pause.exists)
+        app.buttons["board.collapse"].tap(); brush.tap()
+        XCTAssertTrue(primary.label.contains("查询原任务")); XCTAssertFalse(pause.exists)
+        primary.tap(); XCTAssertTrue(pause.isHittable); primary.tap() // collapse while the resumed read finishes
+        XCTAssertTrue(app.descendants(matching: .any)["board.artwork"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(pause.exists)
+    }
+
     func testAtelierPickerImportsTwoSelectedImages() throws {
         #if targetEnvironment(simulator)
-        // Opt in only on a dedicated simulator seeded with synthetic PNGs via simctl addmedia.
-        guard ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"]?.hasPrefix("Cove-Atelier-QA-") == true else {
-            throw XCTSkip("Requires a dedicated Cove-Atelier-QA- simulator containing synthetic images only")
-        }
+        // This test uses only simulator Photos; CI seeds two synthetic PNGs with simctl addmedia.
         continueAfterFailure = false
         let app = XCUIApplication(); app.launchArguments = ["--preview", "--board-result-qa"]; app.launch()
         let brush = app.buttons["chat.imageBoard"]
@@ -391,10 +450,10 @@ final class CoveChatStyleUITests: XCTestCase {
         let picker = app.buttons["board.addReferences"]
         XCTAssertTrue(picker.waitForExistence(timeout: 5)); picker.tap()
         let cells = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'PXGGridLayout-Info' OR identifier == 'Photo' OR elementType == %d", XCUIElement.ElementType.cell.rawValue))
-        XCTAssertTrue(cells.element(boundBy: 1).waitForExistence(timeout: 6))
+        XCTAssertTrue(cells.element(boundBy: 1).waitForExistence(timeout: 6), app.debugDescription)
         cells.element(boundBy: 0).tap(); cells.element(boundBy: 1).tap()
         let done = app.buttons.matching(NSPredicate(format: "label MATCHES[c] %@", "^(Add|添加|加入|Done|完成)(.*[0-9].*)?$" )).firstMatch
-        XCTAssertTrue(done.waitForExistence(timeout: 5)); done.tap()
+        XCTAssertTrue(done.waitForExistence(timeout: 5), app.debugDescription); done.tap()
         XCTAssertTrue(app.buttons["board.removeRef.2"].waitForExistence(timeout: 12))
         XCTAssertTrue(picker.label.contains("2"))
         #else
@@ -407,6 +466,7 @@ final class CoveChatStyleUITests: XCTestCase {
         let app = XCUIApplication(); app.launchArguments = ["--preview", "--board-result-qa"]; app.launch()
         let brush = app.buttons["chat.imageBoard"]
         XCTAssertTrue(brush.waitForExistence(timeout: 12))
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "composer-copy"; shot.lifetime = .keepAlways; add(shot)
         brush.tap()
         let primary = app.buttons["board.primary"]
         XCTAssertTrue(primary.waitForExistence(timeout: 5)); primary.tap(); primary.tap()
@@ -449,6 +509,48 @@ final class CoveChatStyleUITests: XCTestCase {
     func testPhotoSaveAllowed() { exercisePhotoSave(allow: true) }
     func testPhotoSaveDenied() { exercisePhotoSave(allow: false) }
 
+    func testAvatarStaysPutAcrossPresenceAndKeyboard() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        var centers: [CGPoint] = []
+        for busy in [false, true] {
+            app.launchArguments = ["--preview"] + (busy ? ["--preview-replying"] : [])
+            app.launch()
+            let title = app.buttons["chat.identity"]
+            XCTAssertTrue(title.waitForExistence(timeout: 10))
+            XCTAssertTrue((title.value as? String)?.hasPrefix(busy ? "正在回复" : "最近活跃") == true)
+            centers.append(try avatarInkCenter(app, title))
+            app.textViews["chat.input"].tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            centers.append(try avatarInkCenter(app, title)); app.terminate()
+        }
+        for center in centers.dropFirst() {
+            XCTAssertEqual(center.x, centers[0].x, accuracy: 1)
+            XCTAssertEqual(center.y, centers[0].y, accuracy: 1)
+        }
+        print("COVE avatar centers \(centers)")
+    }
+
+    // Measure the visible avatar glyph, not the fixed-width AX capsule around it.
+    private func avatarInkCenter(_ app: XCUIApplication, _ title: XCUIElement) throws -> CGPoint {
+        let image = try XCTUnwrap(app.screenshot().image.cgImage), s = CGFloat(image.width)/app.frame.width
+        let rect = CGRect(x: title.frame.minX+2, y: title.frame.midY-10, width: 52, height: 20)
+        let px = rect.applying(CGAffineTransform(scaleX: s, y: s)).integral
+        let crop = try XCTUnwrap(image.cropping(to: px)), w = crop.width, h = crop.height
+        var bytes = [UInt8](repeating: 0, count: w*h*4)
+        bytes.withUnsafeMutableBytes { buf in
+            let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w*4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        var x = 0, y = 0, n = 0
+        for i in 0..<(w*h) {
+            let r = Int(bytes[i*4]), g = Int(bytes[i*4+1]), b = Int(bytes[i*4+2])
+            if max(r,g,b)-min(r,g,b) > 45 && min(r,g,b) < 160 { x += i%w; y += i/w; n += 1 }
+        }
+        XCTAssertGreaterThan(n, 12)
+        return CGPoint(x: (px.minX+CGFloat(x)/CGFloat(max(1,n)))/s, y: (px.minY+CGFloat(y)/CGFloat(max(1,n)))/s)
+    }
+
     func testAvatarAndNameShareTheScreenCenter() {
         let app = XCUIApplication()
         // Filled history exercises the live scroll-edge material behind the header.
@@ -477,9 +579,9 @@ final class CoveChatStyleUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--preview"]
         app.launch()
-        let message = app.staticTexts["chat.message.p4"]
+        let message = app.textViews["chat.message.p4"]
         XCTAssertTrue(message.waitForExistence(timeout: 10))
-        XCTAssertEqual(message.label, "就叫 Cove 吧。")
+        XCTAssertEqual(message.value as? String, "就叫 Cove 吧。")
         let bubble = app.otherElements["chat.bubble.p4"]
         let timestamp = app.staticTexts["chat.timestamp.p4"]
         XCTAssertTrue(bubble.exists)
@@ -502,7 +604,7 @@ final class CoveChatStyleUITests: XCTestCase {
         XCTAssertFalse(app.buttons["terminal.send"].isEnabled)
         XCTAssertFalse(app.buttons["terminal.models"].isEnabled)
         app.buttons["terminal.close"].tap()
-        XCTAssertTrue(app.textFields["chat.input"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textViews["chat.input"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["chat.terminal"].isHittable)
     }
 
@@ -526,6 +628,52 @@ final class CoveChatStyleUITests: XCTestCase {
         add(screenshot)
     }
 
+    private let sampleCopyBody = "那就慢慢把这里住满。\n你的琐事、我的回应，都好好留着。"
+
+    private func pasteIntoComposer(_ app: XCUIApplication) -> String {
+        let input = app.descendants(matching: .any).matching(identifier: "chat.input").firstMatch
+        input.tap()
+        input.press(forDuration: 1.1)
+        let paste = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", ["Paste", "粘贴", "粘貼", "黏贴", "貼上"])).firstMatch
+        XCTAssertTrue(paste.waitForExistence(timeout: 5), app.debugDescription)
+        paste.tap()
+        return input.value as? String ?? ""
+    }
+
+    func testBubbleOnlyOffersWholeCopyOnLongPress() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview", "--chat-send-qa"]
+        app.launch()
+        let bubble = app.otherElements["chat.bubble.p3"]
+        XCTAssertTrue(bubble.waitForExistence(timeout: 12))
+        XCTAssertFalse(app.buttons["chat.copy.p3"].exists)
+        XCTAssertFalse(app.buttons["复制全文"].exists)
+        // Hit visible padding, not a link or a selectable character.
+        bubble.coordinate(withNormalizedOffset: CGVector(dx: 0.035, dy: 0.45)).press(forDuration: 0.85)
+        let copy = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "复制")).firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout: 4))
+        copy.tap()
+        XCTAssertEqual(pasteIntoComposer(app), sampleCopyBody)
+    }
+
+    func testLongPressCopyKeepsNativeSelectedRange() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview", "--chat-send-qa"]
+        app.launch()
+        let body = app.descendants(matching: .any).matching(identifier: "chat.message.p3").firstMatch
+        XCTAssertTrue(body.waitForExistence(timeout: 12))
+        body.coordinate(withNormalizedOffset: CGVector(dx: 0.34, dy: 0.28)).press(forDuration: 0.8)
+        let copy = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", ["Copy", "复制", "拷贝", "拷貝"])).firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout: 4), "Selected-range Copy must be on the first menu page. " + app.debugDescription)
+        copy.tap()
+        let part = pasteIntoComposer(app)
+        XCTAssertFalse(part.isEmpty)
+        XCTAssertTrue(sampleCopyBody.contains(part))
+        XCTAssertNotEqual(part, sampleCopyBody)
+    }
+
     func testLikeContextMenuAndReactionToggle() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -534,7 +682,7 @@ final class CoveChatStyleUITests: XCTestCase {
         let body = app.staticTexts["chat.message.p3"]
         XCTAssertTrue(body.waitForExistence(timeout: 10))
         let originalText = body.label
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         let originalDraft = input.value as? String
         let reaction = app.buttons["chat.reaction.p3"]
         XCTAssertFalse(reaction.exists)

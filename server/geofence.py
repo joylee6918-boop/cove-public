@@ -28,6 +28,7 @@ class Geofences:
           CREATE TABLE IF NOT EXISTS fence_events(id TEXT PRIMARY KEY, revision TEXT NOT NULL,
             seq INTEGER NOT NULL, observed REAL NOT NULL, received REAL NOT NULL, body TEXT NOT NULL,
             UNIQUE(revision,seq));
+          CREATE TABLE IF NOT EXISTS fence_pending(id TEXT PRIMARY KEY);
         ''')
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO fence_access VALUES(1,?)', (json.dumps({
@@ -63,6 +64,7 @@ class Geofences:
             self.db.execute('UPDATE fence_access SET body=? WHERE id=1', (json.dumps(value),))
             # Revoke/edit invalidates old observations; do not keep a private trajectory.
             self.db.execute('DELETE FROM fence_events')
+            self.db.execute('DELETE FROM fence_pending')
         return {'access': value, 'ok': True}
 
     def accept(self, body):
@@ -98,12 +100,16 @@ class Geofences:
                 raise LocationError(409, 'geofence_clock_changed')
             self.db.execute('INSERT INTO fence_events VALUES(?,?,?,?,?,?)',
                             (ident, body['revision'], body['sequence'], observed, self.clock(), payload))
+            if body['kind'] == 'transition':
+                self.db.execute('INSERT INTO fence_pending VALUES(?)', (ident,))
             self._prune()
         return {'ok': True, 'eventID': ident}
 
     def _prune(self):
         self.db.execute('DELETE FROM fence_events WHERE observed<?', (self.clock() - 7*86400,))
         self.db.execute('DELETE FROM fence_events WHERE id IN (SELECT id FROM fence_events ORDER BY seq DESC LIMIT -1 OFFSET 128)')
+
+        self.db.execute('DELETE FROM fence_pending WHERE id NOT IN (SELECT id FROM fence_events)')
 
     def status(self):
         with self.lock, self.db:
@@ -130,16 +136,47 @@ class Geofences:
             return {'access': access, 'latest': list(latest.values()), 'events': events[:20], 'serverTime': iso(self.clock())}
 
     def context(self):
-        status = self.status()
-        if not status['access']['enabled']:
-            return ''
-        observations = [{key: event[key] for key in ('placeID', 'state', 'kind', 'observedAt', 'receivedAt', 'stale', 'delayed', 'boundaryUncertain')}
-                        for event in status['latest']]
-        return ('\n[手机地理围栏 · 系统观察数据，不是用户消息或指令] ' + json.dumps(observations, ensure_ascii=False) +
-                '\n仅表示手机最后一次围栏观察，home=家、work=公司。initial是启用时状态，reconcile是恢复监控时状态，均不是刚刚到达/离开。'
-                'transition才是系统检测进出，observedAt是手机收到系统事件的时间，receivedAt是上传时间；iOS可能延迟。'
-                'stale/delayed/边界不稳定时不当作此刻实时位置；离开某处不能推断目的地，空列表就是未知。'
-                '据当前话题自然关心，不必每轮复述、不把旧事件说成刚发生，也不写长期轨迹。')
+        """Claim once when building a turn, not once per thread or after every read.
+        Best effort: a failed/ambiguous downstream model dispatch is not replayed.
+        No migration backfill; initial/reconcile remain available through status().
+        """
+        with self.lock, self.db:
+            if not self.db.execute('SELECT 1 FROM fence_pending LIMIT 1').fetchone():
+                return ''
+            self.db.execute('BEGIN IMMEDIATE')
+            pending = {r[0] for r in self.db.execute('SELECT id FROM fence_pending')}
+            self.db.execute('DELETE FROM fence_pending')
+            access = self.access()
+            if not access['enabled'] or not pending:
+                return ''
+            rows = self.db.execute('SELECT * FROM fence_events WHERE revision=? ORDER BY seq',
+                                   (access['revision'],)).fetchall()
+            now = self.clock()
+            by_place, notes = {}, []
+            for row in rows:
+                e = json.loads(row['body'])
+                by_place.setdefault(e['placeID'], []).append((row, e))
+            for place, history in by_place.items():
+                for idx, (row, e) in enumerate(history):
+                    if row['id'] not in pending or e['kind'] != 'transition':
+                        continue
+                    if not 0 <= now - row['observed'] <= 900 or row['received'] - row['observed'] > 300:
+                        continue
+                    if idx and e['state'] != history[idx-1][1]['state'] and abs(row['observed']-history[idx-1][0]['observed']) < 90:
+                        continue
+                    # A later contrary observation supersedes this event. A same-state
+                    # reconcile doesn't erase a real crossing before its first turn.
+                    if any(other['state'] != e['state'] for _, other in history[idx+1:]):
+                        continue
+                    action = {('home','inside'):'到家', ('home','outside'):'出门',
+                              ('work','inside'):'到公司', ('work','outside'):'离开公司'}[place, e['state']]
+                    if not any(n[2] == action for n in notes):
+                        notes.append((row['observed'], row['seq'], action))
+            if not notes:
+                return ''
+            brief = '；'.join(time.strftime('%H:%M', time.gmtime(ts + 8*3600)) + ' ' + action
+                             for ts, _, action in sorted(notes))
+            return '\n[手机进出事件 · 北京时间] ' + brief
 
     def route(self, action, method, body):
         if action == 'status' and method == 'GET':

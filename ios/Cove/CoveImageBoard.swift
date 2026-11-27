@@ -48,7 +48,7 @@ final class CoveImageBoardModel: ObservableObject {
         let scope = BoardScope(store)
         if page == nil && !FileManager.default.fileExists(atPath: scope.directory.appending(path: "board.json").path) { return }
         refresh(store: store)
-        if store.isConnected, page?.record.pending != nil { page?.recover() } // GET original ID only
+        if store.isConnected, page?.record.pending != nil { page?.recover(automatic: true) } // GET original ID only; respect an explicit pause
     }
 }
 
@@ -134,6 +134,7 @@ private struct BoardRecord: Codable {
     var result: String?
     var mime: String?
     var pending: String?
+    var waitPaused: Bool? // Optional for pre-pause board.json files.
     var unread = false
 }
 
@@ -216,7 +217,12 @@ private final class BoardPage: ObservableObject, Identifiable {
     private(set) var record = BoardRecord()
     @Published var choices = BoardChoice.presets
     @Published var notice: String?
-    @Published var running = false
+    enum Stage: String {
+        case idle = "", preparing = "正在准备参考图", submitting = "正在提交", querying = "正在查询原任务"
+        case waiting = "等待服务出图", downloading = "正在取回原图"
+    }
+    @Published private(set) var stage = Stage.idle
+    var running: Bool { stage != .idle }
     @Published var importing = false
     @Published var sending = false
     @Published private(set) var savingPhoto = false
@@ -361,12 +367,16 @@ private final class BoardPage: ObservableObject, Identifiable {
     var fixtureCollapsed = false
     func startFixture() {
         guard scope.fixture, live, !running else { return }
+        guard record.pending == nil else { return }
         let id = UUID().uuidString.lowercased()
-        var next = record; next.pending = id
+        var next = record; next.pending = id; next.waitPaused = nil
         guard commit(next) else { return }
-        fixtureCollapsed = false; running = true
+        waitForFixture(id)
+    }
+    private func waitForFixture(_ id: String) {
+        fixtureCollapsed = false; stage = .waiting
         job = Task {
-            defer { running = false; job = nil }
+            defer { endJob() }
             do {
                 for _ in 0..<250 where !fixtureCollapsed { try await Task.sleep(for: .milliseconds(80)) }
                 guard live, fixtureCollapsed else { return }
@@ -375,7 +385,7 @@ private final class BoardPage: ObservableObject, Identifiable {
                     UIColor.systemIndigo.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 48, height: 32))
                 }
                 try await install(CoveBoardImage(mime: "image/png", data: png), id: id)
-            } catch { finish(id, message: "测试样图未就绪") }
+            } catch { if !Task.isCancelled { finish(id, message: "测试样图未就绪") } }
         }
     }
     #endif
@@ -387,38 +397,65 @@ private final class BoardPage: ObservableObject, Identifiable {
         let model = record.model, id = UUID().uuidString.lowercased()
         let names = record.referenceNames, urls = names.compactMap { file($0) }
         guard urls.count == names.count else { notice = "参考图无法读取，请重新选择或移除。"; return }
-        running = true; notice = nil
+        stage = .preparing; notice = nil
         job = Task {
-            defer { running = false; job = nil }
+            defer { endJob() }
             let refs: [String]
             do { refs = try await Task.detached { try BoardMedia.encodedReferences(urls) }.value }
-            catch { if live { notice = (error as? BoardFailure) == .batchTooLarge ? "本次参考图合计超过 16 MiB，未提交。请减少图片或使用较小的原图。" : "参考图未能全部读取，未提交。" }; return }
+            catch { if live, !Task.isCancelled { notice = (error as? BoardFailure) == .batchTooLarge ? "本次参考图合计超过 16 MiB，未提交。请减少图片或使用较小的原图。" : "参考图未能全部读取，未提交。" }; return }
             guard live, !Task.isCancelled else { return }
-            var next = record; next.pending = id
+            var next = record; next.pending = id; next.waitPaused = nil
             guard commit(next) else { return } // write-ahead before the only POST
+            stage = .submitting
             do {
                 let first = try await store.boardSubmit(id: id, model: model, prompt: prompt, references: refs)
+                guard live, !Task.isCancelled, record.waitPaused != true else { return }
                 await follow(id, first: first, store: store)
             } catch {
-                guard live else { return }
+                guard live, !Task.isCancelled, record.pending == id else { return }
                 if let http = error as? CoveHTTPError, (400..<500).contains(http.status),
                    ![408, 409, 425, 499].contains(http.status) {
                     finish(id, message: http.status == 413 ? "这批参考图超过上传大小限制，未拆分提交。请使用较小的图片。" : "服务拒绝了生成请求（HTTP \(http.status)）。请检查模型或提示词。")
-                } else { notice = "提交结果未知。请查询原任务，不会重复提交。" }
+                } else if record.waitPaused != true { notice = "提交结果未知。请查询原任务，不会重复提交。" }
             }
         }
     }
-    func recover() {
-        guard live, scope.online, !running, let id = record.pending, let store else { return }
-        running = true; notice = nil
+    private func endJob() {
+        // Pausing a read releases the UI immediately. Its old completion must not clear a newer read.
+        if !Task.isCancelled { stage = .idle; job = nil }
+    }
+    func pauseWaiting() {
+        guard live, running else { return }
+        if record.pending != nil {
+            var next = record; next.waitPaused = true
+            guard commit(next) else { return }
+        }
+        // Do not interrupt the only POST or race it with a GET that could return a premature 404.
+        if stage != .submitting { job?.cancel(); job = nil }
+        stage = .idle
+        notice = record.pending == nil ? "已停止准备，尚未提交。" : nil
+    }
+    func recover(automatic: Bool = false) {
+        guard live, !running, let id = record.pending, let store else { return }
+        if record.waitPaused == true {
+            guard !automatic else { return }
+            var next = record; next.waitPaused = nil
+            guard commit(next) else { return }
+        }
+        if job != nil { stage = .submitting; return } // Reattach to the one POST still in flight.
+        #if DEBUG && targetEnvironment(simulator)
+        if scope.fixture { waitForFixture(id); return }
+        #endif
+        guard scope.online else { return }
+        stage = .querying; notice = nil
         job = Task {
-            defer { running = false; job = nil }
+            defer { endJob() }
             await follow(id, first: nil, store: store)
         }
     }
     private func finish(_ id: String, message: String) {
-        guard live, record.pending == id else { return }
-        var next = record; next.pending = nil
+        guard live, record.pending == id, !Task.isCancelled else { return }
+        var next = record; next.pending = nil; next.waitPaused = nil
         if commit(next) { notice = message }
     }
     private func follow(_ id: String, first: CoveBoardJob?, store: CoveStore) async {
@@ -434,18 +471,19 @@ private final class BoardPage: ObservableObject, Identifiable {
                         finish(id, message: "服务未找到原任务或任务已过期。未重新提交。"); return
                     }
                 }
-                guard live, record.pending == id else { return }
+                guard live, record.pending == id, !Task.isCancelled else { return }
                 guard state.id.caseInsensitiveCompare(id) == .orderedSame else { notice = "服务返回的任务不匹配，请稍后查询。"; return }
                 switch state.status.lowercased() {
                 case "succeeded", "completed", "done", "success", "finished":
+                    stage = .downloading
                     let image = try await store.boardImage(id)
-                    guard live, record.pending == id else { return }
+                    guard live, record.pending == id, !Task.isCancelled else { return }
                     try await install(image, id: id)
                     return
                 case "failed", "error", "cancelled", "canceled", "expired", "rejected":
                     finish(id, message: state.error == "Provider rejected the edit request" ? "模型未接受这次编辑请求，请检查参考图数量、大小或提示词。未拆单或自动重试。" : "生成未完成。可调整草稿后重新生成。"); return
                 case "pending", "queued", "running", "processing", "submitted", "in_progress", "accepted":
-                    current = nil
+                    stage = .waiting; current = nil
                     try await Task.sleep(for: .seconds(attempt < 5 ? 2 : 5))
                 case "unknown":
                     finish(id, message: "服务无法确认这次出图结果，未自动重试。再次点生成将是新的请求，可能再次计费。"); return
@@ -466,10 +504,10 @@ private final class BoardPage: ObservableObject, Identifiable {
                 try data.write(to: url, options: BoardMedia.protection)
                 return try BoardMedia.preview(url, pixels: 1536)
             }.value
-            guard live, record.pending == id else { throw CancellationError() }
+            guard live, record.pending == id, !Task.isCancelled else { throw CancellationError() }
             let old = file(record.result)
             var next = record; next.result = url.lastPathComponent; next.mime = image.mime
-            next.unread = true; next.pending = nil
+            next.unread = true; next.pending = nil; next.waitPaused = nil
             guard commit(next) else { throw BoardFailure.storage }
             picture = small; notice = nil; photoSaveError = nil
             didInstall?(url.lastPathComponent)
@@ -620,8 +658,12 @@ private struct BoardForm: View {
                 HStack(spacing: 3) {
                     ForEach(0..<3) { n in Rectangle().fill([inks.blue, inks.coral, inks.ink][n]).frame(width: 9, height: 13) }
                 }.accessibilityHidden(true)
-                Text(page.running ? "正在出图" : "COVE PRESS").font(.system(.caption2, design: .monospaced)).tracking(1.1)
-                    .foregroundStyle(inks.quiet).accessibilityHidden(!page.running)
+                if page.running {
+                    Button("暂停等待") { writing = false; page.pauseWaiting() }
+                        .frame(minHeight: 44).accessibilityIdentifier("board.pause")
+                } else {
+                    Text(page.record.waitPaused == true ? "已暂停等待" : "COVE PRESS").font(.caption2).foregroundStyle(inks.quiet)
+                }
                 Spacer(minLength: 0)
                 Button { footerTap() } label: {
                     HStack(spacing: 9) {
@@ -673,6 +715,8 @@ private struct BoardForm: View {
         }
     }
     private var hint: String? {
+        if page.record.waitPaused == true { return "已暂停等待。服务端可能仍在出图；点「查询原任务」取回同一张图，不会重新生成。" }
+        if page.running { return page.stage.rawValue + "。暂停只停止本机等待，已提交的请求可能仍会计费。" }
         #if DEBUG && targetEnvironment(simulator)
         if page.scope.fixture { return "界面测试 · 仅使用本地样图，不调用绘图服务。" }
         #endif
@@ -694,8 +738,8 @@ private struct BoardForm: View {
             } else {
                 VStack(alignment: .leading, spacing: 9) {
                     CoveAtelierType(text: "PROOF SHEET").foregroundStyle(inks.blue).accessibilityHidden(true)
-                    Text(page.running ? "正在着色" : "空白画纸").font(.system(.title, design: .serif)).foregroundStyle(inks.ink)
-                    Text(page.running ? "收起也会继续画。" : "从一行字开始。").font(.subheadline).foregroundStyle(inks.quiet)
+                    Text(page.running ? page.stage.rawValue : (page.record.waitPaused == true ? "已暂停等待" : "空白画纸")).font(.system(.title, design: .serif)).foregroundStyle(inks.ink)
+                    Text(page.running ? "可以收起画板，也可以暂停等待。" : (page.record.pending != nil ? "随时查询原任务。" : "从一行字开始。")).font(.subheadline).foregroundStyle(inks.quiet)
                 }.padding(24)
             }
         }.frame(maxWidth: .infinity)

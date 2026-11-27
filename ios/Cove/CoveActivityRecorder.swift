@@ -42,6 +42,7 @@ final class CoveActivityRecorder: NSObject, ObservableObject {
         guard !ProcessInfo.processInfo.arguments.contains("--preview") else { return }
         BGTaskScheduler.shared.register(forTaskWithIdentifier: taskID, using: .main) { task in
             Task { @MainActor in
+                Self.shared.plannedRetry = nil
                 let work = Task { await Self.shared.schedule() }
                 task.expirationHandler = { work.cancel() }
                 await work.value
@@ -50,10 +51,13 @@ final class CoveActivityRecorder: NSObject, ObservableObject {
         }
     }
 
-    @Published private(set) var state = ActivityQueueState()
+    @Published private(set) var state = ActivityQueueSummary()
     @Published private(set) var error: String?
-    private let queue: AppActivityQueue
-    private let credentials = CoveKeychainCredentials()
+    private let worker: ActivityJournalWorker
+    private var configurationVersion: UInt = 0
+    private var configurationEdits = 0
+    private var plannedRetry: Date?
+    private let retryQueue = DispatchQueue(label: "cove.activity.retryPlan", qos: .utility)
     private var pumping = false
     private var pumpAgain = false
     private var previewPaused = false
@@ -74,20 +78,21 @@ final class CoveActivityRecorder: NSObject, ObservableObject {
     }()
     private override init() {
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        queue = AppActivityQueue(directory: root.appendingPathComponent("CoveAppActivity", isDirectory: true))
+        worker = ActivityJournalWorker(directory: root.appendingPathComponent("CoveAppActivity", isDirectory: true))
         super.init()
-        refresh()
     }
-    func refresh() {
-        guard !previewPaused else { return }
-        do { state = try queue.snapshot(); error = nil }
-        catch { self.error = "本机记录暂时不可用，已保留旧文件。请解锁并重新打开 Cove。" }
+    private func editConfiguration(_ edit: @escaping @Sendable (AppActivityQueue) throws -> Void) async throws {
+        configurationVersion &+= 1; configurationEdits += 1
+        defer { configurationEdits -= 1; Task { await schedule() } }
+        try await worker.perform(edit)
     }
-    func setEnabled(_ enabled: Bool) {
-        do { try queue.setEnabled(enabled); refresh(); Task { await schedule() } }
+    func setEnabled(_ enabled: Bool) async {
+        do { try await editConfiguration { try $0.setEnabled(enabled) } }
         catch { self.error = error.localizedDescription }
     }
-    func save(recipient: ActivityRecipient, baseURL: String, token: String, enabled: Bool) throws {
+    func save(recipient: ActivityRecipient, baseURL: String, token: String, enabled: Bool) async throws {
+        try await editConfiguration { queue in
+        let credentials = CoveKeychainCredentials()
         let base = try AppActivityQueue.validatedBaseURL(baseURL)
         try queue.validateDestinationChange(recipient, baseURL: base)
         let old = try queue.snapshot().destinations.first { $0.id == recipient }
@@ -102,22 +107,22 @@ final class CoveActivityRecorder: NSObject, ObservableObject {
         // Store in Keychain before committing the reference. A failed journal write never loses the old config.
         try credentials.write(secret, account: account)
         try queue.configure(ActivityDestination(id: recipient, baseURL: base, credentialAccount: account, enabled: enabled))
-        refresh()
-        Task { await schedule() }
+        }
     }
     func record(app: ActivityApp, action: ActivityAction) async throws {
         guard !previewPaused, !ProcessInfo.processInfo.arguments.contains("--preview") else { return }
-        _ = try queue.enqueue(app: app, action: action)
-        refresh()
+        let captured = Date()
+        do { try await worker.perform { _ = try $0.enqueue(app: app, action: action, at: captured) } }
+        catch { await schedule(); throw error } // a full journal must still be able to drain
         // Wait only for local URLSession task scheduling, never for a network response.
         await schedule()
     }
-    func retry() {
-        do { try queue.retry(); refresh(); Task { await schedule() } }
+    func retry() async {
+        do { try await editConfiguration { try $0.retry() } }
         catch { self.error = error.localizedDescription }
     }
-    func discardPending() {
-        do { try queue.discardPending(); refresh(); Task { await schedule() } }
+    func discardPending() async {
+        do { try await editConfiguration { try $0.discardPending() } }
         catch { self.error = error.localizedDescription }
     }
     func handleBackgroundEvents(completion: @escaping () -> Void) {
@@ -126,7 +131,9 @@ final class CoveActivityRecorder: NSObject, ObservableObject {
     }
     func schedule() async {
         guard !previewPaused else { return }
+        guard configurationEdits == 0 else { return }
         if pumping { pumpAgain = true; return }
+        let version = configurationVersion
         pumping = true
         defer {
             pumping = false
@@ -135,34 +142,19 @@ final class CoveActivityRecorder: NSObject, ObservableObject {
         do {
             let tasks = await session.allTasks
             guard !previewPaused, !Task.isCancelled else { return }
-            let current = try queue.snapshot()
-            var occupied = Set<ActivityRecipient>()
-            var payloadIDs = Set(current.events.map(\.id))
-            for task in tasks {
-                guard let identity = ActivityUploadIdentity(task.taskDescription), identity.isCurrent(in: current) else {
-                    task.cancel(); continue
+            let plan = try await worker.plan(tasks: tasks.map { ActivityUploadIdentity($0.taskDescription) })
+            guard !previewPaused, !Task.isCancelled, version == configurationVersion, configurationEdits == 0 else { return }
+            if state != plan.summary { state = plan.summary }
+            if error != nil { error = nil }
+            for i in plan.staleTasks { tasks[i].cancel() }
+            for upload in plan.uploads {
+                let destination = upload.destination, identity = upload.identity, file = upload.file
+                let secret = await worker.perform { _ in CoveKeychainCredentials().read(account: destination.credentialAccount) }
+                guard !previewPaused, !Task.isCancelled, version == configurationVersion, configurationEdits == 0 else { return }
+                guard let secret, !secret.isEmpty else {
+                    try await worker.perform { try $0.apply(.blockDestination("上报密钥暂时不可读，请解锁并检查配置。"), identity: identity) }
+                    pumpAgain = true; continue
                 }
-                occupied.insert(identity.recipient)
-                payloadIDs.insert(identity.eventID)
-            }
-            guard current.enabled else {
-                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskID)
-                try queue.cleanPayloads(keeping: payloadIDs)
-                refresh(); return
-            }
-            for destination in current.destinations where destination.enabled && destination.blocked == nil {
-                guard !occupied.contains(destination.id),
-                      let pending = current.events.first(where: {
-                          guard let delivery = $0.deliveries[destination.id.rawValue] else { return false }
-                          return !delivery.blocked && delivery.nextAttempt <= Date()
-                      }) else { continue }
-                let identity = ActivityUploadIdentity(eventID: pending.id, recipient: destination.id,
-                                                      epoch: current.epoch, revision: destination.revision)
-                guard let secret = credentials.read(account: destination.credentialAccount), !secret.isEmpty else {
-                    try queue.apply(.blockDestination("上报密钥暂时不可读，请解锁并检查配置。"), identity: identity)
-                    continue
-                }
-                let file = try queue.payloadFile(for: pending.event)
                 var request = URLRequest(url: destination.endpoint)
                 request.httpMethod = "POST"
                 request.setValue("Bearer " + secret, forHTTPHeaderField: "Authorization")
@@ -172,30 +164,22 @@ final class CoveActivityRecorder: NSObject, ObservableObject {
                 task.taskDescription = identity.encoded
                 task.resume()
             }
-            refresh()
-            try queue.cleanPayloads(keeping: payloadIDs)
-            scheduleRetry()
+            scheduleRetry(next: plan.next)
         } catch {
             self.error = "暂时无法安排上传，未将任何记录标为成功。打开 Cove 后会再次尝试。"
         }
     }
-    private func scheduleRetry() {
-        let dates = state.events.flatMap { event in
-            event.deliveries.compactMap { key, delivery -> Date? in
-                guard !delivery.blocked, state.destinations.contains(where: {
-                    $0.id.rawValue == key && $0.enabled && $0.blocked == nil
-                }) else { return nil }
-                return delivery.nextAttempt
-            }
-        }
-        guard state.enabled, let next = dates.min() else {
-            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskID); return
+    private func scheduleRetry(next: Date?) {
+        let identifier = Self.taskID
+        guard let next else {
+            if plannedRetry != nil { retryQueue.async { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier) } }
+            plannedRetry = nil; return
         }
         let earliest = max(next, Date().addingTimeInterval(30))
-        let identifier = Self.taskID
-        // iOS chooses the actual wake time. Foreground/next Intent also resumes this queue.
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
-        DispatchQueue.global(qos: .utility).async {
+        if let plannedRetry, plannedRetry > Date(), plannedRetry <= earliest { return }
+        plannedRetry = earliest
+        retryQueue.async {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
             let request = BGProcessingTaskRequest(identifier: identifier)
             request.requiresNetworkConnectivity = true
             request.earliestBeginDate = earliest
@@ -207,16 +191,8 @@ final class CoveActivityRecorder: NSObject, ObservableObject {
     private func completed(identity: ActivityUploadIdentity, status: Int?, data: Data, failed: Bool, finalURL: URL?) async {
         guard !previewPaused else { return }
         do {
-            let target = try queue.snapshot().destinations.first { $0.id == identity.recipient }
-            let outcome: ActivityUploadOutcome
-            if !failed, let finalURL, let target, finalURL != target.endpoint {
-                outcome = .blockDestination("服务器发生跳转，回执未被采纳。请核对接收地址。")
-            } else {
-                outcome = ActivityUploadOutcome.classify(status: status, data: data, expectedID: identity.eventID,
-                                                         transportFailed: failed)
-            }
-            try queue.apply(outcome, identity: identity)
-            refresh()
+            let outcome = ActivityUploadOutcome.classify(status: status, data: data, expectedID: identity.eventID, transportFailed: failed)
+            try await worker.perform { try $0.apply(outcome, identity: identity, finalURL: failed ? nil : finalURL) }
             await schedule()
         } catch { self.error = "回执暂时未能存入手机；原事件 ID 已保留，不会生成新事件重传。" }
     }

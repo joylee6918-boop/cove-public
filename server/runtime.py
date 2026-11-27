@@ -513,6 +513,15 @@ class CodexRuntime(TerminalRuntime, RealtimeBridge):
         self.store.prepare_auto_rollover()
         return self.store.claim()
 
+    @property
+    def rate_limit_reset_supported(self):
+        from reset_capability import supports_reset
+        return supports_reset(self.command)
+
+    def rate_limit_reset_identity(self):
+        from reset_capability import account_identity
+        return account_identity(self)
+
     def context_usage(self, conversation):
         from continuity import seed_rollout_usage
         seed_rollout_usage(self.store, conversation, os.getenv('CODEX_HOME', str(Path.home() / '.codex')))
@@ -559,7 +568,11 @@ class CodexRuntime(TerminalRuntime, RealtimeBridge):
         if plan is None:
             account = self.request('account/read', {'refreshToken': False}).get('account')
             plan = account.get('planType') if account else None
-        return {'plan': plan, 'updatedAt': now(), 'windows': windows, 'error': None if windows else '账号未返回额度窗口'}
+        from account_resets import AccountResets, normalize_reset_credits
+        return {'plan': plan, 'updatedAt': now(), 'windows': windows,
+                'resetCredits': normalize_reset_credits(result.get('rateLimitResetCredits')),
+                'resetSupported': AccountResets.supported(self),
+                'error': None if windows else '账号未返回额度窗口'}
 
     def interrupt(self, conversation, cancelled=None):
         with self.state_lock:

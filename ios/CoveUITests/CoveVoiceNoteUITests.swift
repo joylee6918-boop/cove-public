@@ -6,7 +6,7 @@ final class CoveVoiceNoteUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--preview"]
         app.launch()
-        let input = app.textFields["chat.input"]
+        let input = app.textViews["chat.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 10))
         XCTAssertEqual(app.tabBars.firstMatch.buttons.count, 5)
         let toggle = app.buttons["chat.voiceMode"]

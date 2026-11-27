@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import CryptoKit
+import TouchSpace
 import Security
 import UIKit
 import UserNotifications
@@ -12,6 +13,8 @@ import UserNotifications
 final class CoveComposerDraftState: ObservableObject {
     @Published var text: String
     private(set) var conversationID: String
+    // Only a send/clear, explicit insertion or conversation switch may replace native editing.
+    @Published private(set) var editRevision: UInt = 0
 
     init(text: String = "", conversationID: String = "") {
         self.text = text
@@ -20,12 +23,24 @@ final class CoveComposerDraftState: ObservableObject {
 
     func activate(conversationID: String, text: String) {
         self.conversationID = conversationID
-        if self.text != text { self.text = text }
+        replace(with: text)
+    }
+
+    func replace(with value: String) {
+        editRevision &+= 1
+        if text != value { text = value }
     }
 }
 
 @MainActor
-final class CoveStore: ObservableObject {
+final class CoveStore: ObservableObject, TouchChatHost {
+    lazy var touches = TouchSpace(host: self)
+    var touchScope: String { "\(generation)|\(previewMode)|\(activeConversationID)" }
+    var isReplying: Bool { isBusy || messages.last?.status == "streaming" || messages.last?.status == "pending" }
+    func sendTouchNow(_ text: String) -> Bool {
+        guard canSendMessages || isLocalSendQA else { errorMessage = "触摸还没发，连接后可以继续。"; return false }
+        return submitComposer(text, consumeDraft: false)
+    }
     let travel = CoveTravelModel()
     @Published var selectedTab = 2
     @Published var messages: [ChatMessage] = []
@@ -34,7 +49,7 @@ final class CoveStore: ObservableObject {
     let composerDraft = CoveComposerDraftState()
     var draft: String {
         get { composerDraft.text }
-        set { composerDraft.text = newValue }
+        set { composerDraft.replace(with: newValue) }
     }
     @Published var replyToMessageID: String?
     @Published var serverURL = ""
@@ -49,6 +64,17 @@ final class CoveStore: ObservableObject {
     @Published private(set) var pulseLastReceivedAt: Date?
     @Published private(set) var isRefreshingPulse = false
     @Published var usage: UsageSnapshot?
+    @Published private(set) var resetOperation: CoveResetOperation?
+    @Published private(set) var resetHistory: [CoveResetOperation]?
+    @Published private(set) var resetCardError: String?
+    @Published private(set) var isRefreshingResetCards = false
+    @Published private(set) var isUsingResetCard = false
+    @Published private(set) var resetStatusKnown = false
+    private var resetJournalReady = false
+    private var resetJournalScope: String?
+    private var resetRefreshID: UUID?
+    private var resetMutationID: UUID?
+    private let resetIntentDirectory: URL?
     @Published private(set) var sessionContext: CoveSessionContext?
     @Published private(set) var sessionContextError: String?
     @Published private(set) var sessionHandoff: CoveSessionHandoff?
@@ -156,6 +182,7 @@ final class CoveStore: ObservableObject {
     }
     private var cache = Cache()
     private let chatCacheIO = CoveChatCacheIO()
+    private var pollCheckpoint: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var pollTaskID = UUID()
     private var handshakeComplete = false
@@ -192,7 +219,9 @@ final class CoveStore: ObservableObject {
     init(session overrideSession: URLSession? = nil, credentials: any CoveCredentialStore = CoveKeychainCredentials(), healthReader: (any CoveHealthReading)? = nil,
          healthArchive: CoveHealthArchive = CoveHealthArchive(), healthRefreshDefaults: UserDefaults = .standard,
          deviceBackend: (any CoveDeviceActionBackend)? = nil,
+         resetIntentDirectory: URL? = nil,
          connectionPollInterval: TimeInterval = 2, connectionRetryDelays: [TimeInterval] = [1, 2, 4, 8, 15]) {
+        self.resetIntentDirectory = resetIntentDirectory
         self.connectionPollInterval = max(0.01, connectionPollInterval)
         self.connectionRetryDelays = connectionRetryDelays.isEmpty ? [15] : connectionRetryDelays.map { max(0.01, $0) }
         // Injected transports are deterministic tests, not real network paths.
@@ -357,7 +386,12 @@ final class CoveStore: ObservableObject {
                 healthSyncedAt = nil; healthReadAt = nil
             }
             connectedURL = url
+            if connectedToken != token { usage = nil }
             connectedToken = token
+            resetJournalScope = nil
+            resetRefreshID = nil; resetMutationID = nil
+            isRefreshingResetCards = false; isUsingResetCard = false
+            loadResetIntent()
             // Await only the first chat attempt, never auxiliary panels/uploads.
             await startPolling()
         } catch {
@@ -483,6 +517,168 @@ final class CoveStore: ObservableObject {
         await flushPendingStandingHealthIfPossible()
         guard current() else { return }
         scheduleStandingHealthSync()
+    }
+
+    lazy var imageBoard = CoveImageBoardModel()
+    var imageBoardScope: String? { previewMode ? "preview" : resetServiceScope }
+
+    private var resetServiceScope: String? {
+        guard let connectedURL, !connectedToken.isEmpty else { return nil }
+        return SHA256.hash(data: Data((connectedURL.absoluteString + "\n" + connectedToken).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    var resetConfirmationContext: String? {
+        resetServiceScope.map { $0 + ":" + generation.uuidString }
+    }
+
+    var canUseResetCard: Bool {
+        !previewMode && isConnected && resetStatusKnown && resetJournalReady &&
+        !isRefreshingResetCards && !isUsingResetCard && usage?.resetSupported == true &&
+        (usage?.resetCredits?.availableCount ?? 0) > 0 && (resetOperation?.isResolved ?? true)
+    }
+
+    func canUseResetCredit(_ creditID: String) -> Bool {
+        canUseResetCard && usage?.resetCredits?.credits?.contains(where: { $0.id == creditID && $0.isAvailable() }) == true
+    }
+
+    var canRetryResetCard: Bool {
+        !previewMode && isConnected && resetStatusKnown && resetJournalReady &&
+        !isRefreshingResetCards && !isUsingResetCard && usage?.resetSupported == true &&
+        resetOperation != nil && resetOperation?.isResolved == false
+    }
+
+    private func loadResetIntent() {
+        guard !previewMode, let scope = resetServiceScope, scope != resetJournalScope else { return }
+        resetJournalScope = scope
+        resetOperation = nil; resetHistory = nil; resetStatusKnown = false; resetCardError = nil
+        do {
+            resetOperation = try CoveResetIntentJournal(scope: scope, directory: resetIntentDirectory).load()
+            resetJournalReady = true
+        } catch {
+            resetJournalReady = false
+            resetCardError = "本机重置记录暂时无法读取，已暂停使用；原记录保留，请解锁后刷新。"
+        }
+    }
+
+    /// Read-only recovery. Neither opening Settings nor refreshing can consume
+    /// a card. The local intent survives suspension and a missing HTTP receipt.
+    func refreshResetCards() async {
+        guard !previewMode, healthForegroundActive, connectedURL != nil, !isRefreshingResetCards,
+              let scope = resetServiceScope else { return }
+        if !resetJournalReady { resetJournalScope = nil }
+        loadResetIntent()
+        let stamp = generation
+        let refreshID = UUID()
+        resetRefreshID = refreshID
+        isRefreshingResetCards = true
+        resetStatusKnown = false
+        resetHistory = nil
+        func current() -> Bool {
+            stamp == generation && scope == resetServiceScope && !previewMode && !Task.isCancelled
+        }
+        defer {
+            if resetRefreshID == refreshID { isRefreshingResetCards = false; resetRefreshID = nil }
+        }
+        do {
+            let snapshot: UsageSnapshot = try await request("v1/usage")
+            guard current() else { return }
+            usage = snapshot
+            guard resetJournalReady else { return }
+            guard snapshot.resetSupported != nil else {
+                resetCardError = "当前服务尚未提供重置卡功能。"
+                return
+            }
+            let envelope: CoveResetOperationEnvelope = try await request("v1/usage/reset-operation")
+            guard current() else { return }
+            if envelope.supported == false {
+                usage?.resetSupported = false
+                resetCardError = envelope.error ?? "当前运行时尚不支持使用重置卡。"
+                return
+            }
+            if let error = envelope.error { throw CoveError.message(error) }
+            resetHistory = envelope.history
+            let reconciled = try CoveResetIntentJournal.reconcile(local: resetOperation, remote: envelope.operation)
+            if let reconciled { try CoveResetIntentJournal(scope: scope, directory: resetIntentDirectory).save(reconciled) }
+            resetOperation = reconciled
+            resetJournalReady = true
+            resetStatusKnown = true
+            resetCardError = nil
+        } catch {
+            guard current() else { return }
+            resetCardError = "未能确认重置卡状态：\(readable(error))。不会自动使用或重试。"
+        }
+    }
+
+    /// Invoked only by the explicit confirmation button. A retry always keeps
+    /// the original idempotency key, including after relaunch or a timeout.
+    func useResetCard(retry: Bool = false, creditID: String? = nil, confirmationContext: String?) async {
+        guard confirmationContext != nil, confirmationContext == resetConfirmationContext,
+              retry ? canRetryResetCard : canUseResetCard, let scope = resetServiceScope else { return }
+        let stamp = generation
+        let mutationID = UUID()
+        resetMutationID = mutationID
+        isUsingResetCard = true
+        resetCardError = nil
+        func current() -> Bool {
+            stamp == generation && scope == resetServiceScope && !previewMode && !Task.isCancelled
+        }
+        defer {
+            if resetMutationID == mutationID { isUsingResetCard = false; resetMutationID = nil }
+        }
+        await refreshResetCards()
+        guard current(), resetStatusKnown, resetJournalReady, usage?.resetSupported == true else { return }
+        let operation: CoveResetOperation
+        if retry {
+            guard let pending = resetOperation, !pending.isResolved else { return }
+            operation = pending
+        } else {
+            guard resetOperation?.isResolved ?? true, (usage?.resetCredits?.availableCount ?? 0) > 0 else { return }
+            guard let creditID,
+                  usage?.resetCredits?.credits?.contains(where: { $0.id == creditID && $0.isAvailable() }) == true else {
+                resetCardError = "所选重置卡已不可用或详情未返回；未使用其他卡，请刷新后重新选择。"
+                return
+            }
+            let timestamp = Date()
+            operation = CoveResetOperation(idempotencyKey: UUID().uuidString.lowercased(), creditID: creditID,
+                                           state: "unknown", outcome: nil, createdAt: timestamp,
+                                           updatedAt: timestamp, error: nil)
+        }
+        do {
+            try CoveResetIntentJournal(scope: scope, directory: resetIntentDirectory).save(operation)
+        } catch {
+            resetJournalReady = false
+            resetCardError = "无法保存本次重置记录，尚未发送使用请求。请解锁后刷新。"
+            return
+        }
+        resetOperation = operation
+        var body: [String: Any] = ["idempotencyKey": operation.idempotencyKey, "confirmed": true]
+        if let creditID = operation.creditID { body["creditID"] = creditID }
+        do {
+            let envelope: CoveResetOperationEnvelope = try await request("v1/usage/reset", method: "POST", body: body)
+            guard current() else { return }
+            if let error = envelope.error, envelope.operation == nil { throw CoveError.message(error) }
+            guard let receipt = envelope.operation,
+                  receipt.idempotencyKey == operation.idempotencyKey,
+                  receipt.creditID == operation.creditID else {
+                throw CoveError.message("服务返回的重置回执不匹配")
+            }
+            try CoveResetIntentJournal(scope: scope, directory: resetIntentDirectory).save(receipt)
+            resetOperation = receipt
+            // Success is shown from the receipt, never from a guessed decrease
+            // in card count. Quota windows must be fetched from the service.
+            await refreshResetCards()
+        } catch {
+            guard current() else { return }
+            var uncertain = operation
+            uncertain.state = "unknown"; uncertain.updatedAt = Date()
+            uncertain.error = "请求结果尚未确认"
+            resetOperation = uncertain
+            do { try CoveResetIntentJournal(scope: scope, directory: resetIntentDirectory).save(uncertain) }
+            catch { resetJournalReady = false }
+            resetStatusKnown = false
+            resetCardError = "使用结果尚未确认：\(readable(error))。请先刷新状态；若仍未确认，可重试同一请求，不会新建扣卡请求。"
+        }
     }
 
     /// Read-only status recovery; this never creates a model turn.
@@ -663,15 +859,20 @@ final class CoveStore: ObservableObject {
     }
 
     func send() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let body = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTouch = touches.hasPending
+        if submitComposer(touches.composing(body), consumeDraft: true), hasTouch { touches.discard() }
+    }
+
+    private func submitComposer(_ text: String, consumeDraft: Bool) -> Bool {
+        guard !text.isEmpty else { return false }
         #if DEBUG
         if isLocalSendQA {
             // Explicit preview fixture: exercise the real composer/list without a network or cache write.
             let id = UUID().uuidString
             messages.append(.init(id: id, conversationID: "preview", role: "user", text: text,
                                   createdAt: Date(), status: "sent"))
-            draft = ""
+            if consumeDraft { draft = "" }
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(600))
                 guard let self, self.isLocalSendQA else { return }
@@ -692,14 +893,14 @@ final class CoveStore: ObservableObject {
                 self.messages.append(.init(id: "reply-" + id, conversationID: "preview", role: "assistant",
                                            text: "本地模拟回复：" + text, createdAt: Date(), status: "complete"))
             }
-            return
+            return true
         }
         #endif
-        guard !previewMode else { errorMessage = "这里是界面预览。退出预览并连接后，就能和 Assistant 说话。"; return }
-        guard !isSwitchingSession else { errorMessage = "正在接续对话，请等换窗完成后再发送。"; return }
+        guard !previewMode else { errorMessage = "这里是界面预览。退出预览并连接后，就能和 Assistant 说话。"; return false }
+        guard !isSwitchingSession else { errorMessage = "正在接续对话，请等换窗完成后再发送。"; return false }
         if activeConversationID.isEmpty { createLocalConversation() }
-        do { try enqueueChatText(text, id: UUID().uuidString, replyTo: replyToMessageID, consumeDraft: true) }
-        catch { errorMessage = "消息未保存，输入已保留：" + readable(error) }
+        do { try enqueueChatText(text, id: UUID().uuidString, replyTo: consumeDraft ? replyToMessageID : nil, consumeDraft: consumeDraft); return true }
+        catch { errorMessage = "消息未保存，输入已保留：" + readable(error); return false }
     }
 
     /// Uses the same durable outbox as the composer; no alternate model request.
@@ -2206,11 +2407,11 @@ final class CoveStore: ObservableObject {
             guard result.cursor >= after, result.messages.allSatisfy({
                 $0.conversationID == id && ($0.revision.map { $0 > after && $0 <= result.cursor } ?? true)
             }) else { throw CoveError.message("消息同步回执不匹配，已保留本地消息与同步位置。请重新连接。") }
-            if !result.messages.isEmpty { mergeMessages(result.messages) }
+            if !result.messages.isEmpty { mergeMessages(result.messages, checkpoint: false) }
             let oldCursor = cache.cursors[id] ?? 0
             cache.cursors[id] = max(oldCursor, result.cursor)
             if id == activeConversationID, isBusy != result.busy { isBusy = result.busy }
-            if oldCursor != cache.cursors[id] { persist() }
+            if !result.messages.isEmpty || oldCursor != cache.cursors[id] { schedulePollCheckpoint() }
             if result.cursor == after || id != activeConversationID { break }
         }
     }
@@ -2409,14 +2610,6 @@ final class CoveStore: ObservableObject {
             "conversationID": conversation, "journeyID": journeyID, "photoID": photoID, "requestID": requestID])
     }
 
-    lazy var imageBoard = CoveImageBoardModel()
-    var imageBoardScope: String? {
-        if previewMode { return "preview" }
-        guard let connectedURL, !connectedToken.isEmpty else { return nil }
-        return SHA256.hash(data: Data((connectedURL.absoluteString + "\n" + connectedToken).utf8))
-            .map { String(format: "%02x", $0) }.joined()
-    }
-
     func boardModels() async throws -> [CoveBoardModelOption] {
         guard !previewMode, isConnected else { throw CoveError.message("连接 Cove 后可读取绘图模型。") }
         let list: CoveBoardModelList = try await request("v1/image-board/models")
@@ -2466,7 +2659,9 @@ final class CoveStore: ObservableObject {
         }
         let isTravelMutation = path.hasPrefix("v1/travel/") && method == "POST"
         if isTravelMutation { request.timeoutInterval = 95 }
-        let transport = path == "v1/attachments" || (path == "v1/image-board/jobs" && method == "POST") || isTravelMutation ? uploadSession : session
+        // Full-resolution board images can take longer than the ordinary 45 s resource deadline.
+        let isBoardImage = method == "GET" && path.hasPrefix("v1/image-board/jobs/") && path.hasSuffix("/image")
+        let transport = path == "v1/attachments" || (path == "v1/image-board/jobs" && method == "POST") || isBoardImage || isTravelMutation ? uploadSession : session
         let (data, response) = try await transport.data(for: request)
         try Task.checkCancellation()
         guard requestGeneration == generation else { throw CancellationError() }
@@ -2570,7 +2765,22 @@ final class CoveStore: ObservableObject {
         showCurrentMessages()
     }
 
+    // Server revisions can be replayed after termination. Persist messages and
+    // their cursor together, at most once per interval during a stream. Capture
+    // no full cache snapshot while waiting; local outbox writes still fence IO.
+    private func schedulePollCheckpoint() {
+        guard pollCheckpoint == nil, !previewMode else { return }
+        let endpoint = cacheEndpoint
+        pollCheckpoint = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.pollCheckpoint = nil
+            if self.cacheEndpoint == endpoint, !self.previewMode { self.persist() }
+        }
+    }
+
     private func persist() {
+        pollCheckpoint?.cancel(); pollCheckpoint = nil
         guard !previewMode else { return }
         cache.persistenceRevision = (cache.persistenceRevision ?? 0) + 1
         let snapshot = cache, url = cacheURL
@@ -2584,6 +2794,7 @@ final class CoveStore: ObservableObject {
     }
 
     private func persistOrThrow() throws {
+        // A failed durable send can roll back in memory; retain any scheduled server checkpoint.
         cache.persistenceRevision = (cache.persistenceRevision ?? 0) + 1
         try chatCacheIO.writeSynchronously(cache, to: cacheURL)
     }
@@ -2610,12 +2821,12 @@ final class CoveStore: ObservableObject {
         persist()
     }
 
-    private func mergeMessages(_ incoming: [ChatMessage]) {
+    private func mergeMessages(_ incoming: [ChatMessage], checkpoint: Bool = true) {
         for item in incoming {
             if let index = cache.messages.firstIndex(where: { $0.id == item.id }) { cache.messages[index] = cache.messages[index].mergingServerUpdate(item) }
             else { cache.messages.append(item) }
         }
-        showCurrentMessages(); persist()
+        showCurrentMessages(); if checkpoint { persist() }
     }
 
     private func updateStatus(_ id: String, _ status: String, error: String? = nil) {
@@ -2658,6 +2869,10 @@ final class CoveStore: ObservableObject {
         }
         suspend()
         previewMode = true
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("--preview-replying") { isBusy = true }
+        #endif
+        resetHistory = nil
         resetStandingHealthAccess()
         messageHighlight = nil; scrollRequest = nil; searchReturnConversationID = nil
         currentConversationID = nil
@@ -2787,6 +3002,7 @@ final class CoveStore: ObservableObject {
     }
 
     func exitPreview() {
+        resetHistory = nil
         previewMode = false
         pulse = nil; pulseDashboard = nil; pulseError = nil; pulseLastReceivedAt = nil
         sessionContext = nil; sessionHandoff = nil; handoffError = nil; sessionContextError = nil

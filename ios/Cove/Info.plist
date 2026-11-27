@@ -29,6 +29,7 @@
   <key>NSAlarmKitUsageDescription</key><string>用于设置和取消你在 Cove 中确认创建的系统闹钟。</string>
   <key>NSBluetoothAlwaysUsageDescription</key><string>在你主动查找并授权时连接附近的啵啵贝或分欣玩具，由 Cove 发送控制、保活与全停指令。</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>用于在设备本机把你主动录制的语音转成可编辑文字。</string>
+  <key>NSHealthUpdateUsageDescription</key><string>Cove 不向 Apple 健康写入或修改数据；健康功能仅用于读取你主动授权的健康近况。</string>
   <key>NSHealthShareUsageDescription</key><string>在你允许后读取睡眠阶段、心率、血氧、身体指标、活动与健身记录并保存在本机。你可以逐次同意分享，或明确开启持续读取；仅按已授权范围将对应时段和项目发送给你自己的 Cove 服务。</string>
   <key>UIBackgroundModes</key><array><string>remote-notification</string><string>fetch</string><string>processing</string><string>bluetooth-central</string></array>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>

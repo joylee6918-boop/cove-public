@@ -5,7 +5,8 @@ import ImageIO
 import cmark_gfm
 import cmark_gfm_extensions
 
-/// GFM stays in MarkdownUI; Cove customizes only presentation and image consent.
+/// Common textual Markdown is natively selectable as one document. Complex GFM
+/// stays in MarkdownUI, with native text blocks and unchanged image consent.
 struct MarkdownMessageView: View {
     let text: String
     var id: String? = nil
@@ -18,17 +19,15 @@ struct MarkdownMessageView: View {
         if !searchQuery.isEmpty {
             // Search mode reveals the literal stored body, including code/markup
             // matches. Clearing the located highlight restores normal GFM layout.
-            Text(CoveSearchHighlight.text(text, query: searchQuery))
-                .font(.body).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            CoveSelectableMessageText(source: text, searchQuery: searchQuery, identifier: id.map { "chat.message.\($0)" })
         } else if allowsLocationCard, let location = SharedLocation.parse(text) {
             SharedLocationCard(location: location)
         } else if MarkdownPlainText.isPlain(text) {
-            // Preserve Text's intrinsic height and accessibility for the common
-            // history row, without MarkdownUI's block-margin preference layout.
-            Text(text)
-                .font(.body)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            CoveSelectableMessageText(source: text, identifier: id.map { "chat.message.\($0)" })
+        } else if CoveNativeMessageDocument.cached(text).supported {
+            // One text view for common multi-paragraph prose: native selection
+            // can drag continuously across paragraphs, not only inside one line.
+            CoveSelectableMessageText(source: text, mode: .markdown, identifier: id.map { "chat.message.\($0)" })
         } else {
             richBody
         }
@@ -43,7 +42,7 @@ struct MarkdownMessageView: View {
                         .markdownMargin(top: 4, bottom: 10)
                 })
                 .markdownBlockStyle(\.paragraph) { configuration in
-                    Self.paragraph(configuration)
+                    Self.nativeParagraph(configuration)
                         .accessibilityIdentifier(id.map { "chat.message.\($0)" } ?? "markdown.paragraph")
                 }
                 .markdownSoftBreakMode(.lineBreak)
@@ -144,6 +143,17 @@ struct MarkdownMessageView: View {
             .accessibilityIdentifier("markdown.table")
         }
         .tableCell { configuration in
+            tableCell(configuration)
+        }
+        .thematicBreak { Divider().markdownMargin(top: 10, bottom: 10) }
+
+    @ViewBuilder private static func tableCell(_ configuration: TableCellConfiguration) -> some View {
+        let source = configuration.content.renderMarkdown()
+        if CoveNativeMessageDocument.cached(source).supported {
+            CoveSelectableMessageText(source: source, mode: .markdown, fontScale: 0.9,
+                                      bold: configuration.row == 0, unwrapped: true)
+                .padding(.horizontal, 10).padding(.vertical, 7)
+        } else {
             configuration.label
                 .markdownTextStyle {
                     if configuration.row == 0 { FontWeight(.semibold) }
@@ -153,13 +163,29 @@ struct MarkdownMessageView: View {
                 .fixedSize(horizontal: true, vertical: true)
                 .padding(.horizontal, 10).padding(.vertical, 7)
         }
-        .thematicBreak { Divider().markdownMargin(top: 10, bottom: 10) }
+    }
 
-    private static func heading(_ configuration: BlockConfiguration, size: CGFloat) -> some View {
-        configuration.label
+    @ViewBuilder private static func heading(_ configuration: BlockConfiguration, size: CGFloat) -> some View {
+        let source = configuration.content.renderMarkdown()
+        if CoveNativeMessageDocument.cached(source).supported {
+            CoveSelectableMessageText(source: source, mode: .markdown)
+                .markdownMargin(top: 0, bottom: 4)
+        } else {
+            configuration.label
             .markdownTextStyle { FontWeight(.semibold); FontSize(.em(size)) }
             .fixedSize(horizontal: false, vertical: true)
             .markdownMargin(top: 6, bottom: 4)
+        }
+    }
+
+    @ViewBuilder private static func nativeParagraph(_ configuration: BlockConfiguration) -> some View {
+        let source = configuration.content.renderMarkdown()
+        if CoveNativeMessageDocument.cached(source).supported {
+            CoveSelectableMessageText(source: source, mode: .markdown)
+                .markdownMargin(top: 0, bottom: 5)
+        } else {
+            paragraph(configuration)
+        }
     }
 
     private static func paragraph(_ configuration: BlockConfiguration) -> some View {
@@ -177,6 +203,7 @@ final class CovePreparedMarkdown {
     let content: MarkdownContent
     let images: [MarkdownImageReference]
     let widgets: CoveWidgetMarkdownIndex
+    let hasNativeText: Bool
     private static let cache: NSCache<NSString, CovePreparedMarkdown> = {
         let cache = NSCache<NSString, CovePreparedMarkdown>()
         cache.countLimit = 128
@@ -188,6 +215,48 @@ final class CovePreparedMarkdown {
         content = MarkdownContent(source)
         widgets = CoveWidgetMarkdownIndex(source)
         images = source.contains("!") ? MarkdownImageReferences.inline(in: source) : []
+        hasNativeText = Self.findNativeText(in: source)
+    }
+
+    private static func findNativeText(in source: String) -> Bool {
+        cmark_gfm_core_extensions_ensure_registered()
+        guard let parser = cmark_parser_new(CMARK_OPT_DEFAULT) else { return false }
+        defer { cmark_parser_free(parser) }
+        for name in ["autolink", "strikethrough", "tagfilter", "tasklist", "table"] {
+            if let syntax = cmark_find_syntax_extension(name) { cmark_parser_attach_syntax_extension(parser, syntax) }
+        }
+        cmark_parser_feed(parser, source, source.utf8.count)
+        guard let document = cmark_parser_finish(parser) else { return false }
+        defer { cmark_node_free(document) }
+        var nodes = [document]
+        while let node = nodes.popLast() {
+            let type = cmark_node_get_type_string(node).map { String(cString: $0) } ?? ""
+            if type == "code_block" {
+                let language = cmark_node_get_fence_info(node).map { String(cString: $0).split(whereSeparator: \.isWhitespace).first.map(String.init) ?? "" } ?? ""
+                if language != "widget" { return true }
+            }
+            if type == "table_cell" {
+                var inlineNodes: [UnsafeMutablePointer<cmark_node>] = []
+                var child = cmark_node_first_child(node)
+                while let current = child { inlineNodes.append(current); child = cmark_node_next(current) }
+                var textual = !inlineNodes.isEmpty
+                while let inline = inlineNodes.popLast() {
+                    let kind = cmark_node_get_type_string(inline).map { String(cString: $0) } ?? ""
+                    if !["text", "softbreak", "linebreak", "emph", "strong", "code", "link", "strikethrough"].contains(kind) { textual = false; break }
+                    var nested = cmark_node_first_child(inline)
+                    while let current = nested { inlineNodes.append(current); nested = cmark_node_next(current) }
+                }
+                if textual { return true }
+            }
+            if type == "paragraph" || type == "heading", let markdown = cmark_render_commonmark(node, CMARK_OPT_DEFAULT, 0) {
+                let rendered = String(cString: markdown)
+                free(markdown)
+                if CoveNativeMessageDocument.cached(rendered).supported { return true }
+            }
+            var child = cmark_node_first_child(node)
+            while let current = child { nodes.append(current); child = cmark_node_next(current) }
+        }
+        return false
     }
 
     static func cached(_ source: String) -> CovePreparedMarkdown {
@@ -220,19 +289,19 @@ private struct MarkdownCodeBlock: View {
     @ScaledMetric(relativeTo: .body) private var fontSize: CGFloat = 15
     @State private var copiedContent: String?
     @State private var highlightedContent = ""
-    @State private var highlightedText: AttributedString?
+    @State private var highlightedText: NSAttributedString?
     private var request: MarkdownHighlightRequest {
         .init(content: content, language: language, dark: colorScheme == .dark)
     }
-    private var displayedCode: AttributedString {
-        guard let highlightedText else { return AttributedString(content) }
+    private var displayedCode: NSAttributedString? {
+        guard let highlightedText else { return nil }
         if content == highlightedContent { return highlightedText }
         if content.hasPrefix(highlightedContent) {
-            var result = highlightedText
-            result.append(AttributedString(String(content.dropFirst(highlightedContent.count))))
+            let result = NSMutableAttributedString(attributedString: highlightedText)
+            result.append(NSAttributedString(string: String(content.dropFirst(highlightedContent.count))))
             return result
         }
-        return AttributedString(content)
+        return nil
     }
 
     var body: some View {
@@ -251,10 +320,8 @@ private struct MarkdownCodeBlock: View {
             }.padding(.horizontal, 12)
             Divider()
             ScrollView(.horizontal) {
-                Text(displayedCode)
-                    .font(.system(size: fontSize, design: .monospaced))
-                    .fixedSize(horizontal: true, vertical: true)
-                    .textSelection(.enabled)
+                CoveSelectableMessageText(source: content, mode: .code, fontScale: 15 / 17,
+                                          syntax: displayedCode, identifier: "markdown.code.text", unwrapped: true)
                     .padding(12)
             }.accessibilityIdentifier("markdown.code.scroll")
         }
@@ -268,7 +335,7 @@ private struct MarkdownCodeBlock: View {
             let current = request
             let result = MarkdownSyntaxHighlighting.highlighted(current.content, language: current.language, dark: current.dark)
             guard !Task.isCancelled else { return }
-            highlightedText = result.map(MarkdownSyntaxHighlighting.swiftUIText)
+            highlightedText = result
             highlightedContent = current.content
         }
     }
@@ -499,5 +566,400 @@ enum MarkdownImageReferences {
             nodes.append(contentsOf: children.reversed())
         }
         return label
+    }
+}
+
+// MARK: - Native inline selection
+
+struct CoveMessageSelectionAction {
+    let title: String
+    let symbol: String
+    var enabled = true
+    var secondary = false
+    let perform: () -> Void
+}
+
+private struct CoveMessageSelectionActionsKey: EnvironmentKey {
+    static let defaultValue: [CoveMessageSelectionAction] = []
+}
+
+extension EnvironmentValues {
+    var coveMessageSelectionActions: [CoveMessageSelectionAction] {
+        get { self[CoveMessageSelectionActionsKey.self] }
+        set { self[CoveMessageSelectionActionsKey.self] = newValue }
+    }
+}
+
+/// Foundation parses the common textual document; MarkdownUI remains the GFM
+/// renderer for all other structures. Reinsert paragraph separators explicitly:
+/// Foundation's full Markdown parser otherwise concatenates block characters.
+final class CoveNativeMessageDocument {
+    struct Run {
+        var text: String
+        var inline: InlinePresentationIntent
+        var link: URL?
+        var heading: Int
+        var block: Int
+    }
+    let runs: [Run]
+    let supported: Bool
+    var string: String { runs.map(\.text).joined() }
+    private static let cache: NSCache<NSString, CoveNativeMessageDocument> = {
+        let value = NSCache<NSString, CoveNativeMessageDocument>()
+        value.countLimit = 128; value.totalCostLimit = 2 * 1024 * 1024
+        return value
+    }()
+
+    init(_ source: String) {
+        // Images keep the consent/GFM views. HTML is rejected by its native
+        // presentation intent below, not by '<' in comparisons or autolinks.
+        guard !source.contains("!["), !source.contains("[ ]"), !source.lowercased().contains("[x]"),
+              let parsed = try? AttributedString(markdown: source), !parsed.characters.isEmpty else {
+            runs = []; supported = false; return
+        }
+        var result: [Run] = []
+        var previous: Int?
+        var seenItems = Set<Int>()
+        let supportedInline: InlinePresentationIntent = [.emphasized, .stronglyEmphasized, .code, .strikethrough, .softBreak, .lineBreak]
+        for run in parsed.runs {
+            var block: Int?
+            var heading = 0
+            var item: (id: Int, ordinal: Int)?
+            var ordered: Bool?
+            var listDepth = 0
+            var quoteDepth = 0
+            guard let intent = run.presentationIntent else { runs = []; supported = false; return }
+            for component in intent.components {
+                switch component.kind {
+                case .paragraph: block = component.identity
+                case .header(let level): block = component.identity; heading = level
+                case .listItem(let ordinal):
+                    if item == nil { item = (component.identity, ordinal) }
+                case .orderedList: listDepth += 1; if ordered == nil { ordered = true }
+                case .unorderedList: listDepth += 1; if ordered == nil { ordered = false }
+                case .blockQuote: quoteDepth += 1
+                case .thematicBreak: block = component.identity
+                default: runs = []; supported = false; return
+                }
+            }
+            let inline = run.inlinePresentationIntent ?? []
+            guard let block, inline.subtracting(supportedInline).isEmpty else { runs = []; supported = false; return }
+            if let previous, previous != block {
+                result.append(Run(text: "\n", inline: [], link: nil, heading: 0, block: previous))
+            }
+            if previous != block {
+                let marker: String
+                if let item, seenItems.insert(item.id).inserted {
+                    marker = ordered == true ? "\(item.ordinal). " : "• "
+                } else { marker = "" }
+                let prefix = String(repeating: "│ ", count: quoteDepth) +
+                    String(repeating: "  ", count: max(0, listDepth - 1)) + marker
+                if !prefix.isEmpty { result.append(Run(text: prefix, inline: [], link: nil, heading: 0, block: block)) }
+            }
+            let text = inline.contains(.softBreak) || inline.contains(.lineBreak) ? "\n" : String(parsed[run.range].characters)
+            result.append(Run(text: text, inline: inline,
+                              link: run.link, heading: heading, block: block))
+            previous = block
+        }
+        runs = result; supported = !result.isEmpty
+    }
+
+    static func cached(_ source: String) -> CoveNativeMessageDocument {
+        let key = source as NSString
+        if let value = cache.object(forKey: key) { return value }
+        let value = CoveNativeMessageDocument(source)
+        cache.setObject(value, forKey: key, cost: source.utf8.count)
+        return value
+    }
+}
+
+private enum CoveNativeTextMode: String { case plain, markdown, code }
+
+/// UIKit owns the actual selection range, handles, loupe and standard Copy.
+/// This view never focuses, selects all or presents a separate selection page.
+private struct CoveSelectableMessageText: UIViewRepresentable {
+    let source: String
+    var mode: CoveNativeTextMode = .plain
+    var searchQuery = ""
+    var fontScale: CGFloat = 1
+    var bold = false
+    var syntax: NSAttributedString? = nil
+    var identifier: String? = nil
+    var unwrapped = false
+    var selectionSession: CoveWholeSelection?
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.coveMessageSelectionActions) private var actions
+
+    func makeUIView(context: Context) -> CoveMessageSelectionTextView {
+        let view = CoveMessageSelectionTextView()
+        view.installCopyFallback()
+        view.isEditable = false; view.isSelectable = true; view.isScrollEnabled = false
+        view.backgroundColor = .clear
+        view.textContainerInset = .zero; view.textContainer.lineFragmentPadding = 0
+        view.textContainer.lineBreakMode = .byWordWrapping
+        view.adjustsFontForContentSizeCategory = true
+        view.dataDetectorTypes = [.link]
+        view.delegate = context.coordinator
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.clipsToBounds = false
+        return view
+    }
+
+    func updateUIView(_ view: CoveMessageSelectionTextView, context: Context) {
+        _ = dynamicTypeSize
+        context.coordinator.actions = actions
+        view.selectionSession = selectionSession
+        view.accessibilityIdentifier = identifier
+        let size = UIFont.preferredFont(forTextStyle: .body, compatibleWith: view.traitCollection).pointSize * fontScale
+        let key = "\(mode.rawValue)|\(size)|\(bold)|\(colorScheme)|\(searchQuery)\u{0}\(source)"
+        let sameSyntax = (view.syntaxSnapshot == nil && syntax == nil) ||
+            (view.syntaxSnapshot != nil && syntax != nil && view.syntaxSnapshot!.isEqual(to: syntax!))
+        guard view.contentKey != key || !sameSyntax else { return }
+        let previous = view.selectedRange
+        let wasSelecting = view.isFirstResponder && previous.length > 0
+        let value = Self.attributed(source, mode: mode, search: searchQuery, size: size, bold: bold,
+                                    syntax: syntax, key: key)
+        view.contentKey = key
+        view.syntaxSnapshot = syntax
+        view.attributedText = value
+        view.linkTextAttributes = [.foregroundColor: UIColor(CoveStyle.accentText), .underlineStyle: NSUnderlineStyle.single.rawValue]
+        if wasSelecting, previous.location != NSNotFound, previous.location < value.length {
+            view.selectedRange = NSRange(location: previous.location, length: min(previous.length, value.length - previous.location))
+        }
+        view.applyInitialSelectionIfReady()
+        view.invalidateIntrinsicContentSize()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: CoveMessageSelectionTextView, context: Context) -> CGSize? {
+        guard let value = uiView.attributedText else { return .zero }
+        let limit = unwrapped ? CGFloat.greatestFiniteMagnitude : max(1, min(proposal.width ?? 420, 420))
+        let natural = value.boundingRect(with: CGSize(width: limit, height: .greatestFiniteMagnitude),
+                                        options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+        // UITextView.sizeThatFits returns the proposed width. Preserve short
+        // bubble intrinsic width first, then measure height at that exact width.
+        let width = max(1, min(limit, ceil(natural.width) + 1))
+        let fitted = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: ceil(fitted.height))
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    static func dismantleUIView(_ uiView: CoveMessageSelectionTextView, coordinator: Coordinator) {
+        uiView.delegate = nil
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var actions: [CoveMessageSelectionAction] = []
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            if textView.selectedRange.length > 0 { CoveMessageSelectionTextView.active = textView as? CoveMessageSelectionTextView }
+        }
+        func textView(_ textView: UITextView, willPresentEditMenuWith animator: any UIEditMenuInteractionAnimating) {
+            (textView as? CoveMessageSelectionTextView)?.nativeMenuChanged(true)
+        }
+        func textView(_ textView: UITextView, willDismissEditMenuWith animator: any UIEditMenuInteractionAnimating) {
+            (textView as? CoveMessageSelectionTextView)?.nativeMenuChanged(false)
+        }
+        func textView(_ textView: UITextView, editMenuForTextIn range: NSRange,
+                      suggestedActions: [UIMenuElement]) -> UIMenu? {
+            func item(_ action: CoveMessageSelectionAction) -> UIAction {
+                UIAction(title: action.title, image: UIImage(systemName: action.symbol),
+                         attributes: action.enabled ? [] : .disabled) { _ in action.perform() }
+            }
+            // Like CCC: keep UIKit's Copy (and its range/handles) first. Whole
+            // message actions must never replace or restart a native selection.
+            var extras: [UIMenuElement] = actions.filter { !$0.secondary }.map(item)
+            let more = actions.filter { $0.secondary }.map(item)
+            if !more.isEmpty {
+                extras.append(UIMenu(title: "更多消息操作", image: UIImage(systemName: "ellipsis.circle"), children: more))
+            }
+            return UIMenu(children: suggestedActions + (extras.isEmpty ? [] : [UIMenu(options: .displayInline, children: extras)]))
+        }
+        func textView(_ textView: UITextView, shouldInteractWith URL: URL,
+                      in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
+            MarkdownImageReferences.permitsLink(URL)
+        }
+    }
+
+    @MainActor private static let attributedCache: NSCache<NSString, NSAttributedString> = {
+        let value = NSCache<NSString, NSAttributedString>()
+        value.countLimit = 128; value.totalCostLimit = 4 * 1024 * 1024
+        return value
+    }()
+
+    @MainActor private static func attributed(_ source: String, mode: CoveNativeTextMode, search: String,
+                                             size: CGFloat, bold: Bool, syntax: NSAttributedString?, key: String) -> NSAttributedString {
+        if syntax == nil, let cached = attributedCache.object(forKey: key as NSString) { return cached }
+        let output = NSMutableAttributedString(string: "")
+        let color = UIColor(CoveStyle.text)
+        if mode == .markdown {
+            let document = CoveNativeMessageDocument.cached(source)
+            // Callers only choose this path after a successful structural parse.
+            // A failed parse never displays Markdown source as ordinary prose.
+            guard document.supported else { return output }
+            var blockRanges: [Int: NSRange] = [:]
+            var headings: [Int: Int] = [:]
+            for run in document.runs {
+                let scale: CGFloat = [1: 1.2, 2: 1.12, 3: 1.06, 4: 1.05, 5: 1, 6: 1][run.heading] ?? 1
+                let isCode = run.inline.contains(.code)
+                let weight: UIFont.Weight = bold || run.heading > 0 || run.inline.contains(.stronglyEmphasized) ? .semibold : .regular
+                var font = isCode ? UIFont.monospacedSystemFont(ofSize: size * 0.88, weight: weight)
+                                  : UIFont.systemFont(ofSize: size * scale, weight: weight)
+                if run.inline.contains(.emphasized), let descriptor = font.fontDescriptor.withSymbolicTraits(font.fontDescriptor.symbolicTraits.union(.traitItalic)) {
+                    font = UIFont(descriptor: descriptor, size: font.pointSize)
+                }
+                var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+                if isCode { attributes[.backgroundColor] = UIColor.tertiarySystemFill }
+                if run.inline.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+                if let url = run.link, MarkdownImageReferences.permitsLink(url) { attributes[.link] = url }
+                let range = NSRange(location: output.length, length: (run.text as NSString).length)
+                output.append(NSAttributedString(string: run.text, attributes: attributes))
+                if let old = blockRanges[run.block] { blockRanges[run.block] = NSUnionRange(old, range) }
+                else { blockRanges[run.block] = range }
+                headings[run.block] = max(headings[run.block] ?? 0, run.heading)
+            }
+            for (block, range) in blockRanges {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineSpacing = size * 0.04
+                paragraph.paragraphSpacing = NSMaxRange(range) < output.length ? (headings[block] == 0 ? 5 : 4) : 0
+                paragraph.paragraphSpacingBefore = (headings[block] ?? 0) > 0 ? 6 : 0
+                output.addAttribute(.paragraphStyle, value: paragraph, range: range)
+            }
+        } else {
+            let font = mode == .code ? UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+                                    : UIFont.systemFont(ofSize: size, weight: bold ? .semibold : .regular)
+            output.append(NSAttributedString(string: source, attributes: [.font: font, .foregroundColor: color]))
+            if let syntax, syntax.string == source {
+                syntax.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: syntax.length)) { value, range, _ in
+                    if let value { output.addAttribute(.foregroundColor, value: value, range: range) }
+                }
+            }
+            for range in CoveSearchHighlight.ranges(in: source, query: search) {
+                output.addAttributes([.backgroundColor: UIColor.systemYellow.withAlphaComponent(0.8), .foregroundColor: UIColor.black], range: NSRange(range, in: source))
+            }
+        }
+        let immutable = NSAttributedString(attributedString: output)
+        if syntax == nil { attributedCache.setObject(immutable, forKey: key as NSString, cost: source.utf8.count * 2) }
+        return immutable
+    }
+}
+
+/// Explicit in-bubble selection uses one immutable document even for GFM
+/// tables, code or interactive cards. Finishing restores the live rich view.
+@MainActor final class CoveWholeSelection {
+    let source: String
+    let startWithAll: Bool
+    weak var view: UITextView?
+    init(source: String, all: Bool) { self.source = source; startWithAll = all }
+    func selectAll() {
+        guard let view else { return }
+        view.becomeFirstResponder()
+        view.selectedRange = NSRange(location: 0, length: view.textStorage.length)
+    }
+    func copySelection() -> Bool {
+        guard let view, let range = view.selectedTextRange,
+              let text = view.text(in: range), !text.isEmpty else { return false }
+        UIPasteboard.general.string = text
+        return true
+    }
+}
+
+struct CoveWholeMessageText: View {
+    let session: CoveWholeSelection
+    var body: some View {
+        CoveSelectableMessageText(source: session.source, selectionSession: session)
+            .id(ObjectIdentifier(session))
+    }
+}
+
+final class CoveMessageSelectionTextView: UITextView {
+    // UIKit sometimes ends a stationary long press in a read-only text view
+    // without offering its edit menu. Keep native handles and let UIKit win
+    // whenever it did present one; otherwise anchor a range-only copy at the finger.
+    private var nativeMenuPresented = false
+    private var lastNativeMenu = Date.distantPast
+    private lazy var rangeMenu = UIEditMenuInteraction(delegate: self)
+    private var pressAnchor: CGPoint?
+    func installCopyFallback() {
+        addInteraction(rangeMenu)
+        let press = UILongPressGestureRecognizer(target: self, action: #selector(copyPress(_:)))
+        press.minimumPressDuration = 0.48
+        press.cancelsTouchesInView = false
+        press.delegate = self
+        addGestureRecognizer(press)
+    }
+    func nativeMenuChanged(_ shown: Bool) {
+        nativeMenuPresented = shown
+        if shown { lastNativeMenu = Date() }
+    }
+    @objc private func copyPress(_ press: UILongPressGestureRecognizer) {
+        let point = press.location(in: self)
+        switch press.state {
+        case .began:
+            pressAnchor = point
+        case .ended:
+            guard let anchor = pressAnchor else { return }
+            pressAnchor = nil
+            guard hypot(point.x - anchor.x, point.y - anchor.y) < 12 else { return }
+            let start = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
+                guard let self, self.window != nil, !self.nativeMenuPresented,
+                      self.lastNativeMenu < start.addingTimeInterval(-0.6),
+                      let pos = self.closestPosition(to: anchor) else { return }
+                let idx = self.offset(from: self.beginningOfDocument, to: pos)
+                guard idx >= 0, idx < self.textStorage.length,
+                      self.textStorage.attribute(.link, at: idx, effectiveRange: nil) == nil else { return }
+                let previous = self.selectedRange
+                self.becomeFirstResponder()
+                if previous.length == 0 || !NSLocationInRange(idx, previous) {
+                    if let word = self.tokenizer.rangeEnclosingPosition(pos, with: .word, inDirection: .storage(.forward)),
+                       !word.isEmpty {
+                        self.selectedTextRange = word
+                    } else {
+                        self.selectedRange = (self.textStorage.string as NSString).rangeOfComposedCharacterSequence(at: idx)
+                    }
+                }
+                guard self.selectedRange.length > 0 else { return }
+                self.rangeMenu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: anchor))
+            }
+        default: if press.state == .cancelled || press.state == .failed { pressAnchor = nil }
+        }
+    }
+    weak var selectionSession: CoveWholeSelection?
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        applyInitialSelectionIfReady()
+    }
+    func applyInitialSelectionIfReady() {
+        guard window != nil, let session = selectionSession, session.view !== self,
+              textStorage.length > 0 else { return }
+        session.view = self
+        becomeFirstResponder()
+        let length = session.startWithAll ? textStorage.length :
+            (textStorage.string as NSString).rangeOfComposedCharacterSequence(at: 0).length
+        selectedRange = NSRange(location: 0, length: length)
+    }
+
+    var contentKey: String?
+    var syntaxSnapshot: NSAttributedString?
+    static weak var active: CoveMessageSelectionTextView?
+    static func hasSelection(at point: CGPoint) -> Bool {
+        guard let active, active.isFirstResponder, active.selectedRange.length > 0, active.window != nil else { return false }
+        return active.bounds.insetBy(dx: -24, dy: -24).contains(active.convert(point, from: nil))
+    }
+}
+
+extension CoveMessageSelectionTextView: UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+
+    func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
+                             suggestedActions: [UIMenuElement]) -> UIMenu? {
+        let copy = UIAction(title: "复制", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
+            guard let self, let range = self.selectedTextRange,
+                  let value = self.text(in: range), !value.isEmpty else { return }
+            UIPasteboard.general.string = value
+        }
+        return self.delegate?.textView?(self, editMenuForTextIn: selectedRange, suggestedActions: [copy])
+            ?? UIMenu(children: [copy])
     }
 }

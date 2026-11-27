@@ -8,8 +8,14 @@ struct CoveChatTextInput: UIViewRepresentable {
     static let composerPlaceholder = "输入消息…"
     @Binding var text: String
     var focused: Bool
-    var stickerMode: Bool
-    var stickerPanel: AnyView
+    var editRevision: UInt = 0
+    @MainActor final class Handle {
+        weak var coordinator: Coordinator?
+        func commit() { coordinator?.commitMarkedText() }
+    }
+    var handle: Handle?
+    var stickerMode = false
+    var stickerPanel: AnyView = AnyView(EmptyView())
     var onFocusChange: (Bool) -> Void
     var onCompositionChange: (Bool) -> Void = { _ in }
 
@@ -34,14 +40,17 @@ struct CoveChatTextInput: UIViewRepresentable {
         view.accessibilityLabel = "消息输入"
         view.accessibilityIdentifier = "chat.input"
         view.placeholder = Self.composerPlaceholder
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.text = text
         view.updatePlaceholder()
+        context.coordinator.appliedRevision = editRevision
         context.coordinator.textView = view
+        handle?.coordinator = context.coordinator
         view.onMoveToWindow = { [weak coordinator = context.coordinator, weak view] in
             guard let coordinator, let view, view.window != nil else { return }
             coordinator.didAttachToWindow(view)
         }
-        context.coordinator.installKeyboardObserver()
+        if stickerMode { context.coordinator.installKeyboardObserver() }
         context.coordinator.updatePanel(stickerPanel, enabled: stickerMode, for: view)
         return view
     }
@@ -51,33 +60,26 @@ struct CoveChatTextInput: UIViewRepresentable {
         context.coordinator.onFocusChange = onFocusChange
         context.coordinator.onCompositionChange = onCompositionChange
 
-        // Never replace an active IME composition. Its committed delegate
-        // update will flow into the binding normally.
-        if view.markedTextRange == nil, view.text != text {
-            view.text = text
-            view.updatePlaceholder()
-            view.invalidateIntrinsicContentSize()
+        // Ordinary renders never echo the binding over UIKit's live composition.
+        // An explicit external replacement also fences callbacks from the old draft.
+        if context.coordinator.appliedRevision != editRevision {
+            context.coordinator.appliedRevision = editRevision
+            context.coordinator.applyReplacement(text, to: view)
         }
+        if stickerMode { context.coordinator.installKeyboardObserver() }
 
         context.coordinator.updatePanel(stickerPanel, enabled: stickerMode, for: view)
         context.coordinator.attachHostIfNeeded(from: view)
         context.coordinator.reconcileFocus(focused, for: view)
-        context.coordinator.updateScrolling(for: view)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: PlaceholderTextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width > 0 else { return nil }
-        let lineHeight = uiView.font?.lineHeight ?? UIFont.preferredFont(forTextStyle: .body).lineHeight
-        let minimum = ceil(lineHeight)
-        let maximum = ceil(lineHeight * 6)
-        let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        let height = min(maximum, max(minimum, ceil(measured)))
-        let shouldScroll = measured > maximum + 0.5
-        if uiView.isScrollEnabled != shouldScroll { uiView.isScrollEnabled = shouldScroll }
-        return CGSize(width: width, height: height)
+        return CGSize(width: width, height: uiView.editorHeight(for: width))
     }
 
     static func dismantleUIView(_ view: PlaceholderTextView, coordinator: Coordinator) {
+        coordinator.commitMarkedText()
         if view.isFirstResponder { view.resignFirstResponder() }
         view.inputView = nil
         view.onMoveToWindow = nil
@@ -98,6 +100,8 @@ struct CoveChatTextInput: UIViewRepresentable {
         private var keyboardHeight: CGFloat = 280
         private var reportedFocus: Bool?
         private var reportedComposition: Bool?
+        var appliedRevision: UInt?
+        private var applyingReplacement = false
         private var lastRequestedFocus: Bool?
         private var pendingWindowFocus = false
 
@@ -109,11 +113,11 @@ struct CoveChatTextInput: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
-            text.wrappedValue = textView.text
-            (textView as? PlaceholderTextView)?.updatePlaceholder()
-            textView.invalidateIntrinsicContentSize()
-            updateScrolling(for: textView)
-            reportComposition(textView.markedTextRange != nil)
+            guard !applyingReplacement else { return }
+            let marked = textView.markedTextRange != nil
+            if !marked, text.wrappedValue != textView.text { text.wrappedValue = textView.text }
+            (textView as? PlaceholderTextView)?.contentChanged()
+            reportComposition(marked)
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
@@ -121,6 +125,9 @@ struct CoveChatTextInput: UIViewRepresentable {
             reportComposition(textView.markedTextRange != nil)
         }
         func textViewDidEndEditing(_ textView: UITextView) {
+            if !applyingReplacement, textView.markedTextRange == nil, text.wrappedValue != textView.text {
+                text.wrappedValue = textView.text
+            }
             reportFocus(false, for: textView)
             reportComposition(false)
         }
@@ -182,11 +189,19 @@ struct CoveChatTextInput: UIViewRepresentable {
             }
         }
 
-        func updateScrolling(for textView: UITextView) {
-            let lineHeight = textView.font?.lineHeight ?? UIFont.preferredFont(forTextStyle: .body).lineHeight
-            let measured = textView.sizeThatFits(CGSize(width: max(1, textView.bounds.width), height: .greatestFiniteMagnitude)).height
-            let shouldScroll = measured > ceil(lineHeight * 6) + 0.5
-            if textView.isScrollEnabled != shouldScroll { textView.isScrollEnabled = shouldScroll }
+        func commitMarkedText() {
+            guard let view = textView, view.markedTextRange != nil else { return }
+            view.unmarkText()
+            textViewDidChange(view)
+        }
+
+        func applyReplacement(_ value: String, to view: PlaceholderTextView) {
+            applyingReplacement = true
+            defer { applyingReplacement = false }
+            if view.markedTextRange != nil { view.unmarkText() }
+            if view.text != value { view.text = value }
+            view.contentChanged()
+            reportComposition(false)
         }
 
         func updatePanel(_ panel: AnyView, enabled: Bool, for textView: UITextView) {
@@ -276,7 +291,7 @@ final class PlaceholderTextView: UITextView {
 
     override init(frame: CGRect, textContainer: NSTextContainer?) {
         super.init(frame: frame, textContainer: textContainer)
-        placeholderLabel.font = UIFont.preferredFont(forTextStyle: .body)
+        placeholderLabel.font = UIFont.preferredFont(forTextStyle: .footnote)
         placeholderLabel.adjustsFontForContentSizeCategory = true
         placeholderLabel.textColor = .placeholderText
         placeholderLabel.isUserInteractionEnabled = false
@@ -293,6 +308,27 @@ final class PlaceholderTextView: UITextView {
     override func layoutSubviews() {
         super.layoutSubviews()
         placeholderLabel.frame = CGRect(x: 0, y: 0, width: bounds.width, height: font?.lineHeight ?? 24)
+    }
+
+    private var measured: (width: CGFloat, line: CGFloat, height: CGFloat)?
+
+    func editorHeight(for width: CGFloat) -> CGFloat {
+        let line = font?.lineHeight ?? UIFont.preferredFont(forTextStyle: .body).lineHeight
+        if let measured, measured.width == width, measured.line == line { return measured.height }
+        let total = ceil(sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+        let cap = ceil(6 * line)
+        let height = min(cap, max(ceil(line), total))
+        measured = (width, line, height)
+        if isScrollEnabled != (total > cap) { isScrollEnabled = total > cap }
+        return height
+    }
+
+    func contentChanged() {
+        updatePlaceholder()
+        let previous = measured
+        measured = nil
+        if let previous, editorHeight(for: previous.width) == previous.height { return }
+        invalidateIntrinsicContentSize()
     }
 
     func updatePlaceholder() { placeholderLabel.isHidden = !text.isEmpty }

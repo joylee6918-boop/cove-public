@@ -7,7 +7,7 @@ struct CoveActivityRecordingView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("自动记录与同步", isOn: Binding(get: { recorder.state.enabled }, set: recorder.setEnabled))
+                Toggle("自动记录与同步", isOn: Binding(get: { recorder.state.enabled }, set: { value in Task { await recorder.setEnabled(value) } }))
                 Text("快捷指令只调用「记录 App 活动」。记录先存手机，联网失败会保留待传，不因网络故障弹出快捷指令错误。")
                     .font(.footnote).foregroundStyle(.secondary)
                 if let error = recorder.error { Text(error).font(.footnote).foregroundStyle(.red) }
@@ -26,7 +26,7 @@ struct CoveActivityRecordingView: View {
                         }
                         if let error = destination.blocked {
                             Text(error).font(.footnote).foregroundStyle(.red)
-                        } else if let error = recorder.state.events.compactMap({ $0.deliveries[recipient.rawValue]?.error }).first {
+                        } else if let error = recorder.state.errors[recipient.rawValue] {
                             Text(error).font(.footnote).foregroundStyle(.secondary)
                         }
                     } else {
@@ -37,12 +37,15 @@ struct CoveActivityRecordingView: View {
                 }
             }
             Section {
-                Button("重试待传") { recorder.retry() }
-                    .disabled(!recorder.state.enabled || recorder.state.events.isEmpty)
+                if let count = recorder.state.expiredCount, count > 0 {
+                    LabeledContent("已清理过期待传", value: "\(count) 条")
+                }
+                Button("重试待传") { Task { await recorder.retry() } }
+                    .disabled(!recorder.state.enabled || !recorder.state.hasPending)
                 Button("放弃全部待传记录", role: .destructive) { confirmDiscard = true }
-                    .disabled(recorder.state.events.isEmpty)
+                    .disabled(!recorder.state.hasPending)
             } footer: {
-                Text("两边分别确认，一边失败不影响另一边。最多补传 7 天内、服务器配置后发生的记录；超过期限或被拒绝的记录保留并标明失败。后台由 iOS 调度，不保证实时；打开 Cove 或下次自动化会继续同步。")
+                Text("两边分别确认，一边失败不影响另一边。最多补传 7 天内、服务器配置后发生的记录；超过七天的本机待传自动清理，不计为送达，不影响服务器历史。期限内被拒绝的记录保留。后台由 iOS 调度，不保证实时；打开 Cove 或下次自动化会继续同步。")
             }
             Section("配置自动化") {
                 Text("每个 App 分别设置「打开」和「关闭」触发器，各放一个 Cove 的「记录 App 活动」动作，并明确选定对应 App 与活动。不要把多个 App 合在一个触发器后，把动作固定成同一个名称。")
@@ -56,12 +59,12 @@ struct CoveActivityRecordingView: View {
             NavigationStack { ActivityDestinationEditor(recipient: recipient, recorder: recorder) }
         }
         .confirmationDialog("放弃全部尚未确认的记录？", isPresented: $confirmDiscard, titleVisibility: .visible) {
-            Button("放弃手机待传记录", role: .destructive) { recorder.discardPending() }
+            Button("放弃手机待传记录", role: .destructive) { Task { await recorder.discardPending() } }
             Button("取消", role: .cancel) { }
         } message: {
             Text("只清除手机待传队列，不会删除服务器历史。已经送达但回执丢失的记录可能仍在服务器上。")
         }
-        .task { recorder.refresh(); await recorder.schedule() }
+        .task { await recorder.schedule() }
     }
 }
 
@@ -100,10 +103,12 @@ private struct ActivityDestinationEditor: View {
             ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存") {
-                    do {
-                        try recorder.save(recipient: recipient, baseURL: baseURL, token: token, enabled: enabled)
-                        token = ""; dismiss()
-                    } catch { self.error = error.localizedDescription }
+                    Task {
+                        do {
+                            try await recorder.save(recipient: recipient, baseURL: baseURL, token: token, enabled: enabled)
+                            token = ""; dismiss()
+                        } catch { self.error = error.localizedDescription }
+                    }
                 }
             }
         }

@@ -6,6 +6,7 @@ import Foundation
 /// incoming message cannot evict a row the user is reading.
 struct CoveChatRenderWindow {
     static let pageSize = 30
+    static let maximumRows = 4 * pageSize
     private(set) var conversationID: String?
     private(set) var firstID: String?
     private(set) var lastID: String? // nil follows the live tail
@@ -16,7 +17,7 @@ struct CoveChatRenderWindow {
             return max(0, messages.count - Self.pageSize)..<messages.count
         }
         let end = lastID.flatMap { id in messages.firstIndex(where: { $0.id == id }).map { $0 + 1 } } ?? messages.count
-        return first..<max(first, end)
+        return first..<max(first, min(end, first + Self.maximumRows))
     }
 
     mutating func prepare(_ messages: [ChatMessage], conversationID: String) {
@@ -37,12 +38,18 @@ struct CoveChatRenderWindow {
         prepare(messages, conversationID: conversationID)
         let range = range(in: messages, conversationID: conversationID)
         guard !messages.isEmpty else { return }
-        firstID = messages[max(0, range.lowerBound - Self.pageSize)].id
+        let start = max(0, range.lowerBound - Self.pageSize)
+        let end = min(range.upperBound, start + Self.maximumRows)
+        firstID = messages[start].id
+        lastID = end == messages.count ? nil : messages[end - 1].id
     }
 
     mutating func later(_ messages: [ChatMessage], conversationID: String) {
         prepare(messages, conversationID: conversationID)
-        let end = min(messages.count, range(in: messages, conversationID: conversationID).upperBound + Self.pageSize)
+        let visible = range(in: messages, conversationID: conversationID)
+        guard !visible.isEmpty else { return }
+        let end = min(messages.count, visible.upperBound + Self.pageSize)
+        firstID = messages[max(visible.lowerBound, end - Self.maximumRows)].id
         lastID = end == messages.count ? nil : messages[end - 1].id
     }
 
@@ -58,7 +65,7 @@ struct CoveChatRenderWindow {
     mutating func latest(_ messages: [ChatMessage], conversationID: String) {
         // Do not collapse expanded live history on send/keyboard/scroll-bottom.
         // Only an explicit return from a bounded search window changes windows.
-        if self.conversationID != conversationID || lastID != nil { self = Self() }
+        if self.conversationID != conversationID || lastID != nil || range(in: messages, conversationID: conversationID).upperBound < messages.count { self = Self() }
         prepare(messages, conversationID: conversationID)
     }
 }
@@ -292,6 +299,61 @@ struct UsageSnapshot: Codable {
     var updatedAt: Date
     var windows: [UsageWindow]
     var error: String?
+    var resetCredits: CoveResetCredits? = nil
+    var resetSupported: Bool? = nil
+}
+
+struct CoveResetCredits: Codable {
+    var availableCount: Int
+    var credits: [CoveResetCredit]?
+}
+
+struct CoveResetCredit: Codable, Identifiable {
+    var id: String
+    var resetType: String
+    var status: String
+    var grantedAt: Date?
+    var expiresAt: Date?
+    var title: String?
+    var description: String?
+
+    func isAvailable(at date: Date = Date()) -> Bool {
+        status == "available" && !id.isEmpty && (expiresAt == nil || expiresAt! > date)
+    }
+}
+
+struct CoveResetOperation: Codable, Equatable {
+    var idempotencyKey: String
+    var creditID: String?
+    var state: String
+    var outcome: String?
+    var createdAt: Date
+    var updatedAt: Date
+    var error: String?
+
+    var isResolved: Bool {
+        state == "completed" && ["reset", "alreadyRedeemed", "nothingToReset", "noCredit"].contains(outcome ?? "")
+    }
+
+    var statusText: String {
+        guard isResolved else {
+            return state == "dispatching" ? "正在确认重置结果" : "上次使用结果尚未确认"
+        }
+        switch outcome {
+        case "reset": return "已使用一张重置卡"
+        case "alreadyRedeemed": return "上次重置已成功，未重复扣卡"
+        case "nothingToReset": return "当前没有可以重置的额度窗口"
+        case "noCredit": return "账号没有可用重置卡"
+        default: return "重置结果尚未确认"
+        }
+    }
+}
+
+struct CoveResetOperationEnvelope: Decodable {
+    var supported: Bool?
+    var operation: CoveResetOperation?
+    var error: String?
+    var history: [CoveResetOperation]? = nil
 }
 
 struct HealthMetric: Identifiable, Codable {

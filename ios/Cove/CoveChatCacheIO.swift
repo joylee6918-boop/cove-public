@@ -14,7 +14,7 @@ struct CoveDraftSnapshot: Codable {
 /// One ordered writer for both files; encoding never runs on the UI executor.
 /// Sending still waits for its durable outbox checkpoint before any network IO.
 final class CoveChatCacheIO: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "cove.chat-cache.io", qos: .utility)
+    private let queue = DispatchQueue(label: "cove.chat-cache.io", qos: .utility, autoreleaseFrequency: .workItem)
 
     func write<T: Encodable>(_ value: T, to url: URL, completion: @escaping (Error?) -> Void) {
         queue.async {
