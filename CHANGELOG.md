@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-04 — project license
+
+- License Cove-owned code under PolyForm Noncommercial 1.0.0; commercial use requires prior explicit written permission from the maintainer.
+- Preserve third-party licenses, including Touch Space's own PolyForm Noncommercial terms. The maintainer cannot grant commercial rights on behalf of third-party authors; see `COPYING.md`.
+- This entry supersedes earlier statements that no project-level license was specified. No runtime or deployment changes.
+
 ## 2026-11-19 — ordered reference images (build 101)
 
 - Select multiple photos, append another batch or a prior result, remove any one, and reopen the draft with the remaining order intact. Older single-reference drafts and requests are still accepted.

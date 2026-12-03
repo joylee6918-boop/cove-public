@@ -109,7 +109,11 @@ iOS 测试在 `ios/CoveTests` 和 `ios/CoveUITests`。音频 fixture 是重新�
 
 ## 许可
 
-本仓库仍**没有项目级开源许可证**；源码公开不自动授予任意再分发或商用授权。本次更新不改变这个事实。第三方代码/依赖保留其原始许可，见 [第三方声明](docs/THIRD_PARTY_NOTICES.md)。
+Cove 自有代码、文档和原创素材以 [PolyForm Noncommercial 1.0.0](LICENSE) 发布，Copyright (c) 2026 joylee6918-boop。
+
+**允许许可规定的非商业用途；商业使用须事先取得维护者的明确书面授权。** 包括个人学习、自用、非商业修改与分享在内的具体允许范围，以许可证原文为准。这是非商业的源码可用项目，不是允许自由商用的 OSI 开源许可，也不自动要求所有修改公开。
+
+商用许可申请可通过本仓库 Issue 联系维护者；提出申请、仓库公开可见或未获回复均不代表授权。适用范围见 [COPYING.md](COPYING.md)。第三方代码/依赖保留原许可；`ios/Packages/TouchSpace/` 及其本地改编继续适用其作者的 PolyForm Noncommercial 1.0.0，维护者不能代替第三方授予商用许可。见 [第三方声明](docs/THIRD_PARTY_NOTICES.md)。
 
 ### 最近的交互更新
 

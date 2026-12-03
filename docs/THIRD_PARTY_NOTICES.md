@@ -320,4 +320,6 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 
 ## Touch Space
 
+Cove's project license does not replace this component's own license. Its required notices remain intact, and any separate commercial permission must come from its copyright holder, not Cove's maintainer. See [COPYING.md](../COPYING.md).
+
 Copyright (c) 2026 sibylsea-hub (https://github.com/sibylsea-hub). The vendored iOS package and local adaptations are subject to PolyForm Noncommercial 1.0.0, not a permissive or commercial license. See [license](../ios/Packages/TouchSpace/LICENSE) and [upstream and changes](../ios/Packages/TouchSpace/UPSTREAM.md).
